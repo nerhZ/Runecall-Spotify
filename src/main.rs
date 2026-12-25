@@ -85,6 +85,7 @@ enum ViewContext {
         view_id: String,
     },
     Devices,
+    SetupGuide,
 }
 
 #[derive(Debug)]
@@ -358,6 +359,7 @@ impl SpotifyPlugin {
             | ViewContext::TrackDetail { view_id }
             | ViewContext::Playlist { view_id, .. } => view_id.clone(),
             ViewContext::Devices => VIEW_DEVICES.to_string(),
+            ViewContext::SetupGuide => views::VIEW_SETUP_GUIDE.to_string(),
         }
     }
 
@@ -2108,6 +2110,10 @@ impl Plugin for SpotifyPlugin {
             "refresh-devices" => self.handle_refresh_devices(host),
             "transfer-device" => self.handle_transfer_device(host, payload),
             "set-preferred-device" => self.handle_set_preferred_device(host, payload),
+            "setup-guide" => {
+                self.nav_stack.push(ViewContext::SetupGuide);
+                RenderFrame::push(views::build_setup_guide_view())
+            }
             "disconnect" => self.handle_disconnect(host),
             _ => RenderFrame::noop(),
         };

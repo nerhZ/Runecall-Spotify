@@ -17,6 +17,9 @@ pub const VIEW_LIBRARY_LIKED: &str = "library-liked";
 pub const VIEW_NOW_PLAYING: &str = "now-playing";
 pub const VIEW_DEVICES: &str = "devices";
 pub const VIEW_ACCOUNT: &str = "account";
+pub const VIEW_SETUP_GUIDE: &str = "setup-guide";
+pub const SETUP_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
+pub const SETUP_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
 pub const MARKET_OPTIONS: [(&str, &str); 8] = [
     ("", "Auto"),
     ("US", "United States"),
@@ -844,18 +847,24 @@ pub fn build_setup_form(
     ];
     let [client_id_field, preferred_device_field, market_field] = fields;
 
-    let mut view = FormView::new(VIEW_ACCOUNT, "Spotify Account")
-        .submit_label(if connected {
-            "Save & Reconnect"
-        } else {
-            "Connect Spotify"
-        })
-        .field(client_id_field)
-        .field(preferred_device_field)
-        .field(market_field);
-
+    let mut actions = vec![
+        Action::callback("setup-guide", "Setup Guide", json!({})).tone(Tone::Accent),
+        Action::copy_text(
+            "copy-redirect-uri",
+            "Copy Redirect URI",
+            SETUP_REDIRECT_URI,
+            false,
+        )
+        .tone(Tone::Neutral),
+        Action::open_uri(
+            "open-dashboard",
+            "Open Spotify Dashboard",
+            SETUP_DASHBOARD_URL,
+        )
+        .tone(Tone::Neutral),
+    ];
     if connected {
-        view = view.actions(panel(vec![
+        actions.push(
             Action::callback("disconnect", "Disconnect Spotify", json!({}))
                 .icon(named_icon("logout"))
                 .tone(Tone::Danger)
@@ -869,9 +878,69 @@ pub fn build_setup_form(
                     cancel_label: "Cancel".to_string(),
                     destructive: true,
                 }),
-        ]));
+        );
     }
-    view
+
+    FormView::new(VIEW_ACCOUNT, "Spotify Account")
+        .submit_label(if connected {
+            "Save & Reconnect"
+        } else {
+            "Connect Spotify"
+        })
+        .field(client_id_field)
+        .field(preferred_device_field)
+        .field(market_field)
+        .actions(panel(actions))
+}
+
+pub fn build_setup_guide_view() -> DetailView {
+    let markdown = format!(
+        "1. Click **Open Spotify Dashboard** (your form stays saved in Runecall when the browser opens).\n\
+         2. Click **Create app**, name it e.g. `Runecall Spotify`, and add the Redirect URI `{SETUP_REDIRECT_URI}` (optionally also `43822` and `43823`).\n\
+         3. Save the app, open **Settings**, and copy your **Client ID** (no Client Secret is needed).\n\
+         4. Press your Runecall hotkey to return right to the setup form, paste the Client ID, and click **Connect Spotify**."
+    );
+
+    DetailView::new(VIEW_SETUP_GUIDE, "Spotify Setup Guide")
+        .markdown(markdown)
+        .metadata([
+            MetadataItem::Label {
+                title: "Redirect URI".to_string(),
+                value: SETUP_REDIRECT_URI.to_string(),
+                tone: Tone::Neutral,
+            },
+            MetadataItem::Label {
+                title: "Auth Mode".to_string(),
+                value: "OAuth PKCE".to_string(),
+                tone: Tone::Neutral,
+            },
+            MetadataItem::Label {
+                title: "Fallback Ports".to_string(),
+                value: "43822, 43823".to_string(),
+                tone: Tone::Muted,
+            },
+            MetadataItem::Link {
+                title: "Spotify Developer Dashboard".to_string(),
+                text: "Open Spotify Dashboard".to_string(),
+                url: SETUP_DASHBOARD_URL.to_string(),
+            },
+        ])
+        .actions(panel(vec![
+            Action::open_uri(
+                "open-dashboard",
+                "Open Spotify Dashboard",
+                SETUP_DASHBOARD_URL,
+            )
+            .tone(Tone::Accent),
+            Action::copy_text(
+                "copy-redirect-uri",
+                "Copy Redirect URI",
+                SETUP_REDIRECT_URI,
+                false,
+            )
+            .tone(Tone::Neutral),
+            Action::pop("back-to-setup-form", "Back to Setup Form").tone(Tone::Neutral),
+        ]))
 }
 
 pub fn build_search_loading_view(query: &str, showing_detail: bool) -> ListView {

@@ -1013,7 +1013,15 @@ fn setup_form_submit_runs_oauth_pkce_and_transitions_to_library() {
         }
         other => panic!("unexpected market field: {other:?}"),
     }
-    assert!(form.actions.is_none());
+    let actions = form.actions.as_ref().expect("setup quick actions");
+    let action_ids: Vec<&str> = panel_actions(actions)
+        .iter()
+        .map(|action| action.id.as_str())
+        .collect();
+    assert_eq!(
+        action_ids,
+        vec!["setup-guide", "copy-redirect-uri", "open-dashboard"]
+    );
     assert!(harness.fake.oauth_authorize_calls.is_empty());
     assert!(harness.fake.http_requests.is_empty());
 
@@ -1092,6 +1100,172 @@ fn setup_form_submit_runs_oauth_pkce_and_transitions_to_library() {
     let (plugin, result, _) = harness.finish();
     assert!(result.is_ok());
     assert_eq!(plugin.root, RootKind::Library);
+}
+
+#[test]
+fn setup_form_exposes_quick_actions_and_keeps_disconnect_confirmed() {
+    let config = PluginConfig::default();
+
+    let form = views::build_setup_form(&config, false, None);
+    let actions = form.actions.as_ref().expect("setup quick actions");
+    let flattened = panel_actions(actions);
+    let ids: Vec<&str> = flattened.iter().map(|action| action.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["setup-guide", "copy-redirect-uri", "open-dashboard"]
+    );
+
+    assert_eq!(flattened[0].title, "Setup Guide");
+    assert_eq!(flattened[0].tone, Tone::Accent);
+    assert!(flattened[0].confirm.is_none());
+    match &flattened[0].kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected Setup Guide action: {other:?}"),
+    }
+
+    assert_eq!(flattened[1].title, "Copy Redirect URI");
+    assert_eq!(flattened[1].tone, Tone::Neutral);
+    assert!(flattened[1].confirm.is_none());
+    match &flattened[1].kind {
+        ActionKind::CopyText { text, conceal } => {
+            assert_eq!(text, "http://127.0.0.1:43821/callback");
+            assert!(!conceal);
+        }
+        other => panic!("unexpected Copy Redirect URI action: {other:?}"),
+    }
+
+    assert_eq!(flattened[2].title, "Open Spotify Dashboard");
+    assert_eq!(flattened[2].tone, Tone::Neutral);
+    assert!(flattened[2].confirm.is_none());
+    match &flattened[2].kind {
+        ActionKind::OpenUri { uri } => {
+            assert_eq!(uri, "https://developer.spotify.com/dashboard");
+        }
+        other => panic!("unexpected Open Spotify Dashboard action: {other:?}"),
+    }
+
+    let connected = views::build_setup_form(&config, true, None);
+    assert_eq!(connected.submit_label, "Save & Reconnect");
+    let connected_actions = connected.actions.as_ref().expect("connected actions");
+    let flattened = panel_actions(connected_actions);
+    assert_eq!(flattened.len(), 4);
+    let ids: Vec<&str> = flattened.iter().map(|action| action.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "setup-guide",
+            "copy-redirect-uri",
+            "open-dashboard",
+            "disconnect"
+        ]
+    );
+    assert!(flattened[..3].iter().all(|action| action.confirm.is_none()));
+    let disconnect = flattened[3];
+    assert_eq!(disconnect.title, "Disconnect Spotify");
+    assert_eq!(disconnect.tone, Tone::Danger);
+    assert!(matches!(disconnect.kind, ActionKind::Callback { .. }));
+    let confirm = disconnect.confirm.as_ref().expect("disconnect confirm");
+    assert!(confirm.destructive);
+    assert_eq!(confirm.confirm_label, "Disconnect");
+}
+
+#[test]
+fn setup_guide_action_pushes_guide_and_nav_popped_returns_to_form() {
+    let fake = FakeHost::default();
+    let mut harness = Harness::spawn(fake);
+    harness.initialize();
+    let opened = harness.open("library", "", json!({}));
+    let form = expect_form(&opened);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    harness.notifications.clear();
+
+    let pushed = harness.action("library", VIEW_ACCOUNT, "", "setup-guide", json!({}));
+    assert_eq!(pushed.nav, NavDirective::Push);
+    let guide = expect_detail(&pushed);
+    assert_eq!(guide.id, "setup-guide");
+    assert_eq!(guide.title, "Spotify Setup Guide");
+    assert!(!guide.is_loading);
+    assert!(pushed.toast.is_none());
+
+    let markdown = guide.content.markdown.as_deref().expect("guide markdown");
+    for step in [
+        "1. Click **Open Spotify Dashboard** (your form stays saved in Runecall when the browser opens).",
+        "2. Click **Create app**, name it e.g. `Runecall Spotify`, and add the Redirect URI `http://127.0.0.1:43821/callback` (optionally also `43822` and `43823`).",
+        "3. Save the app, open **Settings**, and copy your **Client ID** (no Client Secret is needed).",
+        "4. Press your Runecall hotkey to return right to the setup form, paste the Client ID, and click **Connect Spotify**.",
+    ] {
+        assert!(
+            markdown.contains(step),
+            "guide markdown is missing step: {step}"
+        );
+    }
+
+    let labels: BTreeMap<&str, &str> = guide
+        .content
+        .metadata
+        .iter()
+        .filter_map(|item| match item {
+            MetadataItem::Label { title, value, .. } => Some((title.as_str(), value.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels.get("Redirect URI").copied(),
+        Some("http://127.0.0.1:43821/callback")
+    );
+    assert_eq!(labels.get("Auth Mode").copied(), Some("OAuth PKCE"));
+    assert_eq!(labels.get("Fallback Ports").copied(), Some("43822, 43823"));
+    let link = guide.content.metadata.iter().find_map(|item| match item {
+        MetadataItem::Link { title, url, .. } => {
+            (title == "Spotify Developer Dashboard").then_some(url.as_str())
+        }
+        _ => None,
+    });
+    assert_eq!(link, Some("https://developer.spotify.com/dashboard"));
+    assert_eq!(guide.content.metadata.len(), 4);
+
+    let actions = guide.actions.as_ref().expect("guide actions");
+    let flattened = panel_actions(actions);
+    assert_eq!(flattened.len(), 3);
+    assert_eq!(flattened[0].id, "open-dashboard");
+    assert_eq!(flattened[0].title, "Open Spotify Dashboard");
+    assert_eq!(flattened[0].tone, Tone::Accent);
+    match &flattened[0].kind {
+        ActionKind::OpenUri { uri } => {
+            assert_eq!(uri, "https://developer.spotify.com/dashboard");
+        }
+        other => panic!("unexpected guide dashboard action: {other:?}"),
+    }
+    assert_eq!(flattened[1].id, "copy-redirect-uri");
+    assert_eq!(flattened[1].title, "Copy Redirect URI");
+    assert_eq!(flattened[1].tone, Tone::Neutral);
+    match &flattened[1].kind {
+        ActionKind::CopyText { text, conceal } => {
+            assert_eq!(text, "http://127.0.0.1:43821/callback");
+            assert!(!conceal);
+        }
+        other => panic!("unexpected guide copy action: {other:?}"),
+    }
+    assert_eq!(flattened[2].id, "back-to-setup-form");
+    assert_eq!(flattened[2].title, "Back to Setup Form");
+    assert!(matches!(flattened[2].kind, ActionKind::Pop));
+    assert!(flattened.iter().all(|action| action.confirm.is_none()));
+    assert!(harness.fake.http_requests.is_empty());
+    assert!(harness.fake.oauth_authorize_calls.is_empty());
+
+    let popped = harness.nav_popped("library", "setup-guide", VIEW_ACCOUNT);
+    assert!(popped.is_none());
+
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert_eq!(plugin.nav_stack.len(), 1);
+    assert_eq!(plugin.root_view_id(), VIEW_ACCOUNT);
+    assert!(matches!(
+        plugin.nav_stack[0],
+        ViewContext::Root(RootContext {
+            kind: RootKind::Account
+        })
+    ));
 }
 
 #[test]
@@ -2182,11 +2356,14 @@ fn disconnect_deletes_tokens_clears_cache_and_refreshes_form() {
     assert_eq!(form.submit_label, "Save & Reconnect");
     let actions = form.actions.as_ref().expect("account actions");
     let flattened = panel_actions(actions);
-    assert_eq!(flattened.len(), 1);
-    assert_eq!(flattened[0].id, "disconnect");
-    assert_eq!(flattened[0].title, "Disconnect Spotify");
-    assert_eq!(flattened[0].tone, Tone::Danger);
-    let confirm = flattened[0].confirm.as_ref().expect("disconnect confirm");
+    assert_eq!(flattened.len(), 4);
+    assert_eq!(flattened[0].id, "setup-guide");
+    assert_eq!(flattened[1].id, "copy-redirect-uri");
+    assert_eq!(flattened[2].id, "open-dashboard");
+    assert_eq!(flattened[3].id, "disconnect");
+    assert_eq!(flattened[3].title, "Disconnect Spotify");
+    assert_eq!(flattened[3].tone, Tone::Danger);
+    let confirm = flattened[3].confirm.as_ref().expect("disconnect confirm");
     assert!(confirm.destructive);
     assert_eq!(confirm.confirm_label, "Disconnect");
 
@@ -2194,7 +2371,15 @@ fn disconnect_deletes_tokens_clears_cache_and_refreshes_form() {
     let disconnected = harness.action("account", VIEW_ACCOUNT, "", "disconnect", json!({}));
     let form = expect_form(&disconnected);
     assert_eq!(form.submit_label, "Connect Spotify");
-    assert!(form.actions.is_none());
+    let remaining_actions = form.actions.as_ref().expect("quick actions remain");
+    let remaining_ids: Vec<&str> = panel_actions(remaining_actions)
+        .iter()
+        .map(|action| action.id.as_str())
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec!["setup-guide", "copy-redirect-uri", "open-dashboard"]
+    );
     let toast = disconnected.toast.as_ref().expect("disconnect toast");
     assert_eq!(toast.title, "Disconnected from Spotify");
     assert_eq!(toast.style, ToastStyle::Success);

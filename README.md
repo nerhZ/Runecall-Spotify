@@ -6,6 +6,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 
 ## Features
 
+- **Account setup guide**: the setup form includes inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
 - **Spotify (`sp`) library hub** with filter tabs:
   - **Search**: home view with Now Playing (including the active device), Recently Played, and Top Tracks, then debounced server-side search across tracks, albums, artists, and playlists.
   - **Saved Albums** and **Playlists**: 5-column square cover grids with pagination.
