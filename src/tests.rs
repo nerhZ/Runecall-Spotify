@@ -3760,10 +3760,8 @@ fn status_bar_actions_route_and_refresh_status() {
     assert_eq!(
         request_pairs(&harness.fake),
         vec![
-            (
-                "PUT".to_string(),
-                spotify_url("/v1/me/player/seek?position_ms=0")
-            ),
+            ("POST".to_string(), spotify_url("/v1/me/player/previous")),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             ("POST".to_string(), spotify_url("/v1/me/player/previous")),
             ("GET".to_string(), spotify_url("/v1/me/player")),
             ("PUT".to_string(), spotify_url("/v1/me/player/play")),
@@ -4894,7 +4892,7 @@ fn playlists_tab_loads_playlist_with_null_images() {
 }
 
 #[test]
-fn previous_track_seeks_to_zero_then_skips_previous_in_one_press() {
+fn previous_track_retries_previous_when_first_call_only_rewinds() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
     fake.respond_json_path(
@@ -4926,7 +4924,6 @@ fn previous_track_seeks_to_zero_then_skips_previous_in_one_press() {
         "/v1/me/top/tracks?limit=10&time_range=medium_term",
         json!({ "items": [] }),
     );
-    fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=0", 204);
     fake.respond_status_path("POST", "/v1/me/player/previous", 204);
     let mut harness = initialized(fake);
     harness.open("library", "", json!({}));
@@ -4950,10 +4947,8 @@ fn previous_track_seeks_to_zero_then_skips_previous_in_one_press() {
     assert_eq!(
         request_pairs(&harness.fake),
         vec![
-            (
-                "PUT".to_string(),
-                spotify_url("/v1/me/player/seek?position_ms=0")
-            ),
+            ("POST".to_string(), spotify_url("/v1/me/player/previous")),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             ("POST".to_string(), spotify_url("/v1/me/player/previous")),
             ("GET".to_string(), spotify_url("/v1/me/player")),
         ]

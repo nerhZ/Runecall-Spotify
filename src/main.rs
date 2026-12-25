@@ -2077,23 +2077,6 @@ impl SpotifyPlugin {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
 
-        // Spotify rewinds to 0:00 instead of jumping to the previous track when playback is
-        // past ~3s; seeking to 0 first makes a single Alt+2 press step straight back.
-        let sought_to_zero = if before_track.is_some() {
-            let seek_result = {
-                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
-                connect::seek_with_recovery(&mut spotify, 0, &preferred)
-            };
-            let ok = seek_result.is_ok();
-            #[cfg(not(test))]
-            if ok {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-            ok
-        } else {
-            false
-        };
-
         let result = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
             connect::previous_track_with_recovery(&mut spotify, &preferred)
@@ -2101,6 +2084,22 @@ impl SpotifyPlugin {
         match result {
             Ok(outcome) => {
                 self.refresh_playback_after_change(host, before_id.as_deref());
+                let first_after_id = self
+                    .playback
+                    .as_ref()
+                    .and_then(|playback| playback.item.as_ref())
+                    .map(|track| track.id.as_str());
+                // Spotify Connect often rewinds the current track on the first `previous` call;
+                // automatically send a second `previous` when playback stayed on the same track.
+                if before_id.is_some() && first_after_id == before_id.as_deref() {
+                    let retry = {
+                        let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                        connect::previous_track_with_recovery(&mut spotify, &preferred)
+                    };
+                    if retry.is_ok() {
+                        self.refresh_playback_after_change(host, before_id.as_deref());
+                    }
+                }
                 let after_id = self
                     .playback
                     .as_ref()
@@ -2139,19 +2138,17 @@ impl SpotifyPlugin {
                             Err(error) => self.action_error_frame(host, &error),
                         };
                     }
-                    if sought_to_zero {
-                        let title = before_track
-                            .as_ref()
-                            .map(|track| track.name.clone())
-                            .unwrap_or_else(|| "Current track".to_string());
-                        if let Some(playback) = self.playback.as_mut() {
-                            playback.progress_ms = 0;
-                        }
-                        return self.finish_playback_action_without_refetch(
-                            host,
-                            success_toast("Restarted Track", title),
-                        );
+                    let title = before_track
+                        .as_ref()
+                        .map(|track| track.name.clone())
+                        .unwrap_or_else(|| "Current track".to_string());
+                    if let Some(playback) = self.playback.as_mut() {
+                        playback.progress_ms = 0;
                     }
+                    return self.finish_playback_action_without_refetch(
+                        host,
+                        success_toast("Restarted Track", title),
+                    );
                 }
                 let message = match outcome.device_name.as_deref() {
                     Some(device) => format!("Switched to {device} and went back"),
@@ -2191,19 +2188,6 @@ impl SpotifyPlugin {
                         }
                         Err(play_error) => self.action_error_frame(host, &play_error),
                     };
-                }
-                if sought_to_zero {
-                    let title = before_track
-                        .as_ref()
-                        .map(|track| track.name.clone())
-                        .unwrap_or_else(|| "Current track".to_string());
-                    if let Some(playback) = self.playback.as_mut() {
-                        playback.progress_ms = 0;
-                    }
-                    return self.finish_playback_action_without_refetch(
-                        host,
-                        success_toast("Restarted Track", title),
-                    );
                 }
                 let seek_result = {
                     let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
