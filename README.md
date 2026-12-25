@@ -4,6 +4,20 @@ A standalone Runecall plugin for searching, browsing, and controlling Spotify pl
 
 The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, caching, clipboard access, and URI opening. It depends only on `runecall-plugin-sdk`, `serde`, and `serde_json`.
 
+## Screenshots
+
+### Home
+
+![Home view with Now Playing, recently played tracks, and track details](docs/images/home.png)
+
+### Search
+
+![Search results scoped to tracks with track list and details](docs/images/search.png)
+
+### Saved Albums
+
+![Saved Albums grid with the now playing status bar](docs/images/saved-albums.png)
+
 ## Features
 
 - **Account setup guide**: the setup form opens with a short hint pointing to the inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
@@ -70,6 +84,7 @@ If no device is online, the plugin shows: `No active Spotify Connect device - op
 Cargo.toml
 plugin.toml             Runecall manifest (protocol = 1)
 assets/spotify.svg      Monochrome Spotify icon (24x24 SVG)
+docs/images/            README screenshots
 src/main.rs             Plugin trait, state, routing, actions, navigation
 src/api.rs              Spotify Web API client, 401 retry, response classification, cache helpers
 src/connect.rs          Ranked device targeting and Connect recovery helpers
