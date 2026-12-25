@@ -26,7 +26,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
   - **Saved Albums** and **Playlists**: 5-column square cover grids with 50-item pages. The playing playlist or album is promoted to the first tile with a Playing or Paused badge.
   - **Liked Songs**: paginated track list with play, open album, queue, remove with confirmation, switch device, web player, and copy link actions.
   - **Auto-load on search**: searching inside paginated Playlists, Saved Albums, Saved Playlists, Liked Songs, or Album tracklists automatically loads remaining pages up to 500 items, then filters the complete list locally at 0 ms.
-- **Now Playing status bar**: displays track art, title, artist, elapsed and total time, live progress, equalizer activity, and seven shortcuts: `Alt+1` Play/Pause, `Alt+2` Previous, `Alt+3` Next, `Alt+Left` -15s, `Alt+Right` +15s, `Alt+-` Vol -, and `Alt+=` Vol +. It is refreshed after playback actions and cleared on disconnect or session expiry.
+- **Now Playing status bar**: displays track art, title, artist, elapsed and total time, live progress, equalizer activity, and eight shortcuts: `Alt+1` Play/Pause, `Alt+2` Previous, `Alt+3` Next, `Alt+Left` -15s, `Alt+Right` +15s, `Alt+-` Vol -, `Alt+=` Vol +, and `Alt+R` Cycle Repeat (Off, Context, Track). It is refreshed after playback actions and cleared on disconnect or session expiry.
 - **Spotifast + Soloist Connect support**:
   - Ranks non-restricted devices with your preferred device (exact ID, then name substring) first, then the active device, Soloist, Spotifast, Computer, and remaining devices. After an active device returns `403 Restriction violated`, non-preferred active devices are deferred to the end of recovery so the idle Soloist player is tried first.
   - Recovers from `404` / `NO_ACTIVE_DEVICE` and `403 Restriction violated` playback errors across up to four ranked candidates, targeting each with `device_id` and transferring with `play: false` when needed.
@@ -143,7 +143,7 @@ The manifest expects `target/release/runecall-spotify.exe` on Windows and `targe
 2. Add the repository directory to Runecall's `config.toml`:
 
    ```toml
-   plugin_dev_paths = ["C:/bruh/Git/runecall-spotify"]
+   plugin_dev_paths = ["C:/path/to/runecall-spotify"]
    ```
 
 3. Restart or reload plugins in Runecall.

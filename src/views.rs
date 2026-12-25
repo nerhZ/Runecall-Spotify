@@ -1168,6 +1168,18 @@ fn status_volume_up_action() -> Action {
     .tone(Tone::Neutral)
 }
 
+fn status_cycle_repeat_action(playback: &Playback) -> Action {
+    let (title, icon, tone) = match playback.repeat_state.as_str() {
+        "context" => ("Repeat", "repeat", Tone::Success),
+        "track" => ("Repeat One", "repeat-one", Tone::Success),
+        _ => ("Repeat Off", "repeat-off", Tone::Muted),
+    };
+    Action::callback("status-cycle-repeat", title, json!({}))
+        .shortcut("Alt+R")
+        .icon(named_icon(icon))
+        .tone(tone)
+}
+
 pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<StatusBar> {
     let playback = playback?;
     let track = playback.item.as_ref()?;
@@ -1184,7 +1196,8 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
         .action(status_seek_back_action())
         .action(status_seek_forward_action())
         .action(status_volume_down_action())
-        .action(status_volume_up_action());
+        .action(status_volume_up_action())
+        .action(status_cycle_repeat_action(playback));
     if track.duration_ms > 0 {
         let total_secs = track.duration_ms / 1000;
         let elapsed_secs = (playback.progress_ms / 1000).min(total_secs);

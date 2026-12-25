@@ -2457,6 +2457,18 @@ impl SpotifyPlugin {
         }
     }
 
+    fn handle_status_bar_elapsed_end(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
+        self.refresh_playback_state(host);
+        let frame = if self.is_now_playing_root() {
+            self.reload_now_playing_frame(host, None)
+        } else if self.is_library_home_visible() {
+            self.library_root_frame()
+        } else {
+            RenderFrame::noop()
+        };
+        views::apply_status_bar(frame, self.playback.as_ref())
+    }
+
     fn handle_adjust_volume(&mut self, host: &mut HostClient<'_>, delta: i32) -> RenderFrame {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
@@ -2517,6 +2529,39 @@ impl SpotifyPlugin {
                     host,
                     success_toast("Volume", format!("{next_vol}%")),
                 )
+            }
+            Err(error) => self.action_error_frame(host, &error),
+        }
+    }
+
+    fn handle_cycle_repeat(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
+        let Some(playback) = self.playback.as_ref() else {
+            return views::apply_status_bar(
+                RenderFrame::noop().with_toast(error_toast(
+                    "Repeat Unavailable",
+                    "Start playback in Spotify first.",
+                )),
+                None,
+            );
+        };
+        let next_state = playback.next_repeat_state();
+        let preferred = self.config.preferred_device.clone();
+        let market = self.config.market.clone();
+        let result = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            connect::repeat_with_recovery(&mut spotify, next_state, &preferred)
+        };
+        match result {
+            Ok(_) => {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.repeat_state = next_state.to_string();
+                }
+                let (title, message) = match next_state {
+                    "context" => ("Repeat", "Context"),
+                    "track" => ("Repeat One", "Track"),
+                    _ => ("Repeat Off", "Off"),
+                };
+                self.finish_playback_action_without_refetch(host, success_toast(title, message))
             }
             Err(error) => self.action_error_frame(host, &error),
         }
@@ -3526,6 +3571,8 @@ impl Plugin for SpotifyPlugin {
             "status-seek-forward" => self.handle_seek_relative(host, 15_000),
             "status-vol-down" => self.handle_adjust_volume(host, -10),
             "status-vol-up" => self.handle_adjust_volume(host, 10),
+            "status-cycle-repeat" => self.handle_cycle_repeat(host),
+            "__status_bar_elapsed_end" => self.handle_status_bar_elapsed_end(host),
             "toggle-like" => self.handle_toggle_like(host, payload),
             "remove-liked" => self.handle_remove_liked(host, payload),
             "open-album" => self.handle_open_album(host, payload),

@@ -302,6 +302,14 @@ pub struct Playback {
     pub context_uri: Option<String>,
 }
 
+pub fn next_repeat_state(current: &str) -> &'static str {
+    match current {
+        "context" => "track",
+        "track" => "off",
+        _ => "context",
+    }
+}
+
 impl Playback {
     pub fn repeat_label(&self) -> &'static str {
         match self.repeat_state.as_str() {
@@ -309,6 +317,10 @@ impl Playback {
             "context" => "Context",
             _ => "Off",
         }
+    }
+
+    pub fn next_repeat_state(&self) -> &'static str {
+        next_repeat_state(&self.repeat_state)
     }
 
     pub fn context_label(&self) -> String {
@@ -1418,5 +1430,14 @@ mod tests {
         assert_eq!(page.items[0].image_url, None);
         assert_eq!(page.items[0].owner, "");
         assert_eq!(page.items[0].track_count, 0);
+    }
+
+    #[test]
+    fn next_repeat_state_cycles_and_treats_unknown_as_off() {
+        assert_eq!(next_repeat_state("off"), "context");
+        assert_eq!(next_repeat_state("context"), "track");
+        assert_eq!(next_repeat_state("track"), "off");
+        assert_eq!(next_repeat_state("unknown"), "context");
+        assert_eq!(next_repeat_state(""), "context");
     }
 }

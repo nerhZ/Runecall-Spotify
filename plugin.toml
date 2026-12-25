@@ -3,8 +3,8 @@ name = "Spotify"
 version = "0.1.0"
 protocol = 1
 description = "Search, browse, and control Spotify and Spotifast (Soloist) playback from Runecall."
-author = "Runecall"
-homepage = "https://github.com/runecall/runecall-spotify"
+author = "Runecall / Nerhz"
+homepage = "https://github.com/nerhZ/Runecall-Spotify"
 icon = "assets/spotify.svg"
 
 [executable]

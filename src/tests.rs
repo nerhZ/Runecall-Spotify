@@ -3599,7 +3599,7 @@ fn status_bar_builds_playing_paused_and_none_states() {
         bar.activity,
         Some(StatusActivity::Equalizer { active: true })
     );
-    assert_eq!(bar.actions.len(), 7);
+    assert_eq!(bar.actions.len(), 8);
 
     let toggle = &bar.actions[0];
     assert_eq!(toggle.id, "status-toggle-playback");
@@ -3639,6 +3639,40 @@ fn status_bar_builds_playing_paused_and_none_states() {
         ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
         other => panic!("unexpected status next action: {other:?}"),
     }
+
+    let repeat = &bar.actions[7];
+    assert_eq!(repeat.id, "status-cycle-repeat");
+    assert_eq!(repeat.title, "Repeat Off");
+    assert_eq!(repeat.shortcut.as_deref(), Some("Alt+R"));
+    assert_eq!(repeat.tone, Tone::Muted);
+    assert_eq!(
+        repeat.icon.as_ref().unwrap().source,
+        IconSource::Named("repeat-off".to_string())
+    );
+    match &repeat.kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected status repeat action: {other:?}"),
+    }
+
+    let mut repeat_context = playing.clone();
+    repeat_context.repeat_state = "context".to_string();
+    let context_repeat = &bar_from(&repeat_context).actions[7];
+    assert_eq!(context_repeat.title, "Repeat");
+    assert_eq!(context_repeat.tone, Tone::Success);
+    assert_eq!(
+        context_repeat.icon.as_ref().unwrap().source,
+        IconSource::Named("repeat".to_string())
+    );
+
+    let mut repeat_track = playing.clone();
+    repeat_track.repeat_state = "track".to_string();
+    let track_repeat = &bar_from(&repeat_track).actions[7];
+    assert_eq!(track_repeat.title, "Repeat One");
+    assert_eq!(track_repeat.tone, Tone::Success);
+    assert_eq!(
+        track_repeat.icon.as_ref().unwrap().source,
+        IconSource::Named("repeat-one".to_string())
+    );
 
     let paused = status_playback(false, 234_000, 102_000, None);
     let bar = views::build_now_playing_status_bar(Some(&paused)).expect("paused status bar");
@@ -3703,7 +3737,7 @@ fn status_bar_actions_route_and_refresh_status() {
         panic!("home frame should set the status bar");
     };
     assert_eq!(home_bar.title, "Midnight City");
-    assert_eq!(home_bar.actions.len(), 7);
+    assert_eq!(home_bar.actions.len(), 8);
     assert_eq!(home_bar.actions[0].shortcut.as_deref(), Some("Alt+1"));
     harness.clear_captures();
 
@@ -5464,6 +5498,131 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
 }
 
 #[test]
+fn status_bar_repeat_cycles_and_preserves_state_on_error() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "album", "spotify:album:album-1"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/repeat?state=context", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/repeat?state=track", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/repeat?state=off", 204);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    match home.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[7].title, "Repeat Off"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let next = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-cycle-repeat",
+        json!({}),
+    );
+    assert_eq!(next.toast.as_ref().unwrap().title, "Repeat");
+    match next.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].title, "Repeat");
+            assert_eq!(bar.actions[7].tone, Tone::Success);
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let next = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-cycle-repeat",
+        json!({}),
+    );
+    assert_eq!(next.toast.as_ref().unwrap().title, "Repeat One");
+    match next.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].title, "Repeat One");
+            assert_eq!(bar.actions[7].tone, Tone::Success);
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let next = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-cycle-repeat",
+        json!({}),
+    );
+    assert_eq!(next.toast.as_ref().unwrap().title, "Repeat Off");
+    match next.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].title, "Repeat Off");
+            assert_eq!(bar.actions[7].tone, Tone::Muted);
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/me/player/recently-played?limit=10")
+            ),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/me/top/tracks?limit=10&time_range=medium_term")
+            ),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/repeat?state=context")
+            ),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/repeat?state=track")
+            ),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/repeat?state=off")
+            ),
+        ]
+    );
+
+    harness.fake.http_requests.clear();
+    harness.fake.respond_error_path(
+        "PUT",
+        "/v1/me/player/repeat?state=context",
+        500,
+        "UNKNOWN",
+        "Repeat failed",
+    );
+    let failed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-cycle-repeat",
+        json!({}),
+    );
+    assert_eq!(failed.toast.as_ref().unwrap().style, ToastStyle::Error);
+    match failed.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[7].title, "Repeat Off"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+}
+
+#[test]
 fn fetch_home_fetches_live_recent_and_merges_local_without_current_track() {
     let make_track = |id: &str, name: &str, artist: &str| Track {
         id: id.to_string(),
@@ -5876,6 +6035,89 @@ fn playlist_tracks_preserve_original_slot_position_after_null_entry() {
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.items[0].playlist_position, Some(11));
     assert_eq!(page.items[1].playlist_position, Some(12));
+}
+
+#[test]
+fn status_bar_elapsed_end_refreshes_looped_track_silently() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 179000,
+            "repeat_state": "track",
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 70
+            },
+            "item": {
+                "id": "loop-1",
+                "name": "Loop Song",
+                "uri": "spotify:track:loop-1",
+                "duration_ms": 180000,
+                "artists": [{ "id": "a-1", "name": "Artist" }],
+                "album": { "id": "al-1", "name": "Album", "images": [] }
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 1200,
+            "repeat_state": "track",
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 70
+            },
+            "item": {
+                "id": "loop-1",
+                "name": "Loop Song",
+                "uri": "spotify:track:loop-1",
+                "duration_ms": 180000,
+                "artists": [{ "id": "a-1", "name": "Artist" }],
+                "album": { "id": "al-1", "name": "Album", "images": [] }
+            }
+        }),
+    );
+
+    let refreshed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "__status_bar_elapsed_end",
+        json!({}),
+    );
+    assert!(refreshed.toast.is_none());
+    match refreshed.status_bar.as_ref().expect("status bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.title, "Loop Song");
+            assert_eq!(bar.elapsed_secs, Some(1));
+        }
+        other => panic!("unexpected status bar update: {other:?}"),
+    }
 }
 
 trait GridViewTestExt {
