@@ -1441,7 +1441,8 @@ fn home_view_and_server_side_search_with_market() {
             .iter()
             .any(|action| action.shortcut.as_deref() == Some("Ctrl+D"))
     );
-    assert_eq!(list.sections[1].items.len(), 2);
+    // Current playback track is excluded from Recently Played to avoid duplication.
+    assert_eq!(list.sections[1].items.len(), 1);
     assert_eq!(list.sections[2].items.len(), 2);
 
     let loading_notifications = harness.rendered();
@@ -3711,7 +3712,7 @@ fn status_bar_actions_route_and_refresh_status() {
         "status-toggle-playback",
         json!({}),
     );
-    assert_eq!(paused.nav, NavDirective::Noop);
+    assert_eq!(paused.nav, NavDirective::Replace);
     assert_eq!(paused.toast.as_ref().unwrap().title, "Paused");
     match paused.status_bar.as_ref().expect("updated status bar") {
         StatusBarUpdate::Set(bar) => {
@@ -5458,6 +5459,192 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
         vol_down.toast.as_ref().unwrap().message.as_deref(),
         Some("90%")
     );
+}
+
+#[test]
+fn fetch_home_fetches_live_recent_and_merges_local_without_current_track() {
+    let make_track = |id: &str, name: &str, artist: &str| Track {
+        id: id.to_string(),
+        name: name.to_string(),
+        uri: format!("spotify:track:{id}"),
+        artists: vec![artist.to_string()],
+        ..Track::default()
+    };
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    let stale_recent = vec![make_track("stale-1", "Stale Song", "Old Artist")];
+    fake.cache.insert(
+        api::CACHE_RECENT.to_string(),
+        serde_json::to_string(&stale_recent).unwrap(),
+    );
+    let local_recent = vec![
+        make_track("current-1", "Current Song", "Now Artist"),
+        make_track("local-1", "Local Song", "Recent Artist"),
+    ];
+    fake.cache.insert(
+        api::CACHE_LOCAL_RECENT.to_string(),
+        serde_json::to_string(&local_recent).unwrap(),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 10000,
+            "item": {
+                "id": "current-1",
+                "name": "Current Song",
+                "uri": "spotify:track:current-1",
+                "duration_ms": 180000,
+                "artists": [{ "id": "ar-1", "name": "Now Artist" }],
+                "album": { "id": "al-1", "name": "Album", "images": [] }
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({
+            "items": [
+                {
+                    "track": {
+                        "id": "local-1",
+                        "name": "Local Song",
+                        "uri": "spotify:track:local-1",
+                        "duration_ms": 180000,
+                        "artists": [{ "id": "ar-2", "name": "Recent Artist" }],
+                        "album": { "id": "al-2", "name": "Album", "images": [] }
+                    }
+                },
+                {
+                    "track": {
+                        "id": "remote-2",
+                        "name": "Remote Song",
+                        "uri": "spotify:track:remote-2",
+                        "duration_ms": 180000,
+                        "artists": [{ "id": "ar-3", "name": "Remote Artist" }],
+                        "album": { "id": "al-3", "name": "Album", "images": [] }
+                    }
+                }
+            ]
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+
+    let mut harness = initialized(fake);
+    let frame = harness.open("library", "", json!({}));
+
+    assert!(harness.fake.http_requests.iter().any(|request| {
+        request.method == "GET"
+            && request
+                .url
+                .ends_with("/v1/me/player/recently-played?limit=10")
+    }));
+    let list = match frame.view.unwrap() {
+        View::List(list) => list,
+        other => panic!("expected list view, got {other:?}"),
+    };
+    let recent_section = list
+        .sections
+        .iter()
+        .find(|section| section.title.as_deref() == Some("Recently Played"))
+        .expect("recently played section");
+    let titles: Vec<&str> = recent_section
+        .items
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Local Song", "Remote Song"]);
+}
+
+#[test]
+fn playback_track_transition_records_previous_track_and_refreshes_home() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 10000,
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 70
+            },
+            "item": {
+                "id": "track-a",
+                "name": "Song A",
+                "uri": "spotify:track:track-a",
+                "duration_ms": 180000,
+                "artists": [{ "id": "ar-1", "name": "Artist A" }],
+                "album": { "id": "al-1", "name": "Album A", "images": [] }
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("POST", "/v1/me/player/next", 204);
+
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 1000,
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 70
+            },
+            "item": {
+                "id": "track-b",
+                "name": "Song B",
+                "uri": "spotify:track:track-b",
+                "duration_ms": 180000,
+                "artists": [{ "id": "ar-2", "name": "Artist B" }],
+                "album": { "id": "al-2", "name": "Album B", "images": [] }
+            }
+        }),
+    );
+
+    let skipped = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-next-track",
+        json!({}),
+    );
+    assert_eq!(skipped.nav, NavDirective::Replace);
+    let list = match skipped.view.expect("home view refreshed") {
+        View::List(list) => list,
+        other => panic!("expected list view, got {other:?}"),
+    };
+    let recent_section = list
+        .sections
+        .iter()
+        .find(|section| section.title.as_deref() == Some("Recently Played"))
+        .expect("recently played section");
+    assert_eq!(recent_section.items[0].title, "Song A");
 }
 
 trait GridViewTestExt {

@@ -43,13 +43,16 @@ pub const CACHE_RECENT: &str = "spotify:v1:recently_played";
 pub const CACHE_LIKED: &str = "spotify:v1:liked_tracks";
 pub const CACHE_LAST_PLAYBACK: &str = "spotify:v1:last_playback";
 pub const CACHE_LAST_PLAYBACK_TTL_SECS: u64 = 86_400;
-pub const CACHE_KEYS: [&str; 6] = [
+pub const CACHE_LOCAL_RECENT: &str = "spotify:v1:local_recent";
+pub const CACHE_LOCAL_RECENT_TTL_SECS: u64 = 900;
+pub const CACHE_KEYS: [&str; 7] = [
     CACHE_PLAYLISTS,
     CACHE_ALBUMS,
     CACHE_TOP_TRACKS,
     CACHE_RECENT,
     CACHE_LIKED,
     CACHE_LAST_PLAYBACK,
+    CACHE_LOCAL_RECENT,
 ];
 pub const NO_DEVICE_MESSAGE: &str =
     "No active Spotify Connect device - open Spotifast / Soloist or Spotify";

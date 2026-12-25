@@ -9,7 +9,7 @@ mod tests;
 mod util;
 mod views;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use runecall_plugin_sdk::builders::*;
 use runecall_plugin_sdk::proto::PROTOCOL_VERSION;
@@ -115,6 +115,7 @@ struct SpotifyPlugin {
     playing_context: Option<PlayingContext>,
     playlist_cache: HashMap<String, Playlist>,
     played_history: Vec<Track>,
+    local_recent: Vec<Track>,
     devices: Vec<Device>,
     devices_error: Option<String>,
     now_playing_error: Option<String>,
@@ -135,6 +136,7 @@ impl Default for SpotifyPlugin {
             playing_context: None,
             playlist_cache: HashMap::new(),
             played_history: Vec::new(),
+            local_recent: Vec::new(),
             devices: Vec::new(),
             devices_error: None,
             now_playing_error: None,
@@ -488,6 +490,63 @@ impl SpotifyPlugin {
         }
     }
 
+    fn is_library_home_visible(&self) -> bool {
+        matches!(
+            self.nav_stack.last(),
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::Library,
+                ..
+            }))
+        ) && self.library.tab == LibraryTab::Search
+            && self.library.query.trim().is_empty()
+    }
+
+    fn merge_recent_tracks(
+        local: &[Track],
+        remote: &[Track],
+        current_track_id: Option<&str>,
+    ) -> Vec<Track> {
+        let mut seen = HashSet::new();
+        let mut merged = Vec::with_capacity(10);
+        for track in local.iter().chain(remote.iter()) {
+            if track.id.is_empty() {
+                continue;
+            }
+            if current_track_id.is_some_and(|current| current == track.id) {
+                continue;
+            }
+            if seen.insert(track.id.clone()) {
+                merged.push(track.clone());
+                if merged.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        merged
+    }
+
+    fn record_recent_track(&mut self, host: &mut HostClient<'_>, track: Track) {
+        if track.id.is_empty() || track.uri.is_empty() {
+            return;
+        }
+        self.local_recent.retain(|existing| existing.id != track.id);
+        self.local_recent.insert(0, track.clone());
+        self.local_recent.truncate(10);
+        if let Ok(raw) = serde_json::to_string(&self.local_recent) {
+            let _ = host.cache_set(
+                api::CACHE_LOCAL_RECENT,
+                raw,
+                api::CACHE_LOCAL_RECENT_TTL_SECS,
+            );
+        }
+        if let Some(home) = self.library.home.as_mut() {
+            home.recently_played
+                .retain(|existing| existing.id != track.id);
+            home.recently_played.insert(0, track);
+            home.recently_played.truncate(10);
+        }
+    }
+
     fn is_now_playing_root(&self) -> bool {
         matches!(
             self.nav_stack.last(),
@@ -601,7 +660,8 @@ impl SpotifyPlugin {
         let market = self.config.market.clone();
         let cached_recent: Option<Vec<Track>> = api::cache_read(host, api::CACHE_RECENT);
         let cached_top: Option<Vec<Track>> = api::cache_read(host, api::CACHE_TOP_TRACKS);
-        let mut recent = cached_recent.clone();
+        let recent: Option<Vec<Track>>;
+        let mut fetched_live_recent = false;
         let mut top = cached_top.clone();
         let mut playback = None;
         let mut error = None;
@@ -618,14 +678,16 @@ impl SpotifyPlugin {
                 Err(issue) if issue.is_unauthorized() => return Err(issue),
                 Err(issue) => error = Some(issue.message),
             }
-            if recent.is_none() {
-                match spotify.recently_played(10) {
-                    Ok(tracks) => recent = Some(tracks),
-                    Err(issue) if issue.is_unauthorized() => return Err(issue),
-                    Err(issue) => {
-                        if error.is_none() {
-                            error = Some(issue.message);
-                        }
+            match spotify.recently_played(10) {
+                Ok(tracks) => {
+                    recent = Some(tracks);
+                    fetched_live_recent = true;
+                }
+                Err(issue) if issue.is_unauthorized() => return Err(issue),
+                Err(issue) => {
+                    recent = cached_recent.clone();
+                    if error.is_none() {
+                        error = Some(issue.message);
                     }
                 }
             }
@@ -642,9 +704,7 @@ impl SpotifyPlugin {
             }
         }
 
-        if cached_recent.is_none()
-            && let Some(tracks) = recent.as_ref()
-        {
+        if fetched_live_recent && let Some(tracks) = recent.as_ref() {
             api::cache_write(host, api::CACHE_RECENT, tracks);
         }
         if cached_top.is_none()
@@ -692,10 +752,22 @@ impl SpotifyPlugin {
             );
         }
 
+        if self.local_recent.is_empty() {
+            self.local_recent =
+                api::cache_read::<Vec<Track>>(host, api::CACHE_LOCAL_RECENT).unwrap_or_default();
+        }
+        let current_track_id = playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .map(|track| track.id.as_str());
+        let remote_recent = recent.unwrap_or_default();
+        let merged_recent =
+            Self::merge_recent_tracks(&self.local_recent, &remote_recent, current_track_id);
+
         self.playback = playback;
         self.resolve_playing_context(host)?;
         self.library.home = Some(HomeData {
-            recently_played: recent.unwrap_or_default(),
+            recently_played: merged_recent,
             top_tracks: top.unwrap_or_default(),
         });
         self.library.home_error = error;
@@ -1301,6 +1373,7 @@ impl SpotifyPlugin {
     }
 
     fn refresh_playback_state(&mut self, host: &mut HostClient<'_>) {
+        let previous_track = self.playback.as_ref().and_then(|p| p.item.clone());
         let market = self.config.market.clone();
         let fetched = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
@@ -1319,6 +1392,16 @@ impl SpotifyPlugin {
                     );
                 }
                 self.playback = playback;
+                if let Some(prev) = previous_track {
+                    let current_id = self
+                        .playback
+                        .as_ref()
+                        .and_then(|p| p.item.as_ref())
+                        .map(|t| t.id.as_str());
+                    if current_id != Some(prev.id.as_str()) {
+                        self.record_recent_track(host, prev);
+                    }
+                }
                 if let Err(error) = self.resolve_playing_context(host) {
                     eprintln!("{PROGRAM_NAME}: failed to resolve playing context: {error}");
                 }
@@ -1380,6 +1463,9 @@ impl SpotifyPlugin {
             .map(|track| track.id.clone());
         let frame = if self.is_now_playing_root() {
             self.reload_now_playing_frame(host, Some(toast))
+        } else if self.is_library_home_visible() {
+            self.refresh_playback_after_change(host, prev_id.as_deref());
+            self.library_root_frame().with_toast(toast)
         } else {
             self.refresh_playback_after_change(host, prev_id.as_deref());
             RenderFrame::noop().with_toast(toast)
@@ -1394,6 +1480,8 @@ impl SpotifyPlugin {
     ) -> RenderFrame {
         let frame = if self.is_now_playing_root() {
             self.reload_now_playing_frame(host, Some(toast))
+        } else if self.is_library_home_visible() {
+            self.library_root_frame().with_toast(toast)
         } else {
             RenderFrame::noop().with_toast(toast)
         };
