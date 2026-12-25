@@ -3581,7 +3581,9 @@ fn status_bar_builds_playing_paused_and_none_states() {
     );
     let bar = views::build_now_playing_status_bar(Some(&playing)).expect("playing status bar");
     assert_eq!(bar.title, "Midnight City");
-    assert_eq!(bar.subtitle.as_deref(), Some("M83 · 01:42 / 03:54"));
+    assert_eq!(bar.subtitle.as_deref(), Some("M83"));
+    assert_eq!(bar.elapsed_secs, Some(102));
+    assert_eq!(bar.total_secs, Some(234));
     assert_eq!(
         bar.icon.as_ref().unwrap().source,
         IconSource::Url("https://i.scdn.co/image/track-1.jpg".to_string())
@@ -5173,6 +5175,111 @@ fn previous_track_auto_retries_after_first_press_error_and_succeeds() {
     assert_eq!(frame.toast.as_ref().unwrap().title, "Previous Track");
     match frame.status_bar.as_ref().expect("updated status bar") {
         StatusBarUpdate::Set(bar) => assert_eq!(bar.title, "Previous Song"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+}
+
+#[test]
+fn launch_probes_currently_playing_and_online_soloist_for_paused_song() {
+    // 1. /v1/me/player returns 204, but /v1/me/player/currently-playing returns a paused track.
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("GET", "/v1/me/player", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/currently-playing",
+        json!({
+            "is_playing": false,
+            "progress_ms": 62_000,
+            "item": {
+                "id": "t-paused",
+                "name": "Paused Track",
+                "uri": "spotify:track:t-paused",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Band" }],
+                "type": "track"
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    match home.status_bar.as_ref().expect("paused status bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.title, "Paused Track");
+            assert_eq!(bar.subtitle.as_deref(), Some("Band"));
+            assert_eq!(bar.elapsed_secs, Some(62));
+            assert_eq!(bar.total_secs, Some(180));
+            assert_eq!(
+                bar.activity,
+                Some(StatusActivity::Equalizer { active: false })
+            );
+            assert_eq!(bar.actions[0].title, "Play");
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    // 2. Both player endpoints return 204, but Spotifast Soloist is online -> show recent track paused.
+    let mut fake2 = FakeHost::default();
+    fake2.seed_connected();
+    fake2.respond_status_path("GET", "/v1/me/player", 204);
+    fake2.respond_status_path("GET", "/v1/me/player/currently-playing", 204);
+    fake2.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        json!({
+            "devices": [{
+                "id": "soloist-id",
+                "name": "Spotifast Soloist",
+                "type": "Speaker",
+                "is_active": false,
+                "is_restricted": false,
+                "volume_percent": 50
+            }]
+        }),
+    );
+    fake2.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({
+            "items": [{
+                "track": {
+                    "id": "t-recent",
+                    "name": "Recent Track",
+                    "uri": "spotify:track:t-recent",
+                    "duration_ms": 200_000,
+                    "artists": [{ "id": "a2", "name": "Recent Band" }],
+                    "type": "track"
+                }
+            }]
+        }),
+    );
+    fake2.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness2 = initialized(fake2);
+    let home2 = harness2.open("library", "", json!({}));
+    match home2.status_bar.as_ref().expect("fallback paused bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.title, "Recent Track");
+            assert_eq!(bar.subtitle.as_deref(), Some("Recent Band"));
+            assert_eq!(
+                bar.activity,
+                Some(StatusActivity::Equalizer { active: false })
+            );
+            assert_eq!(bar.actions[0].title, "Play");
+        }
         other => panic!("unexpected status bar: {other:?}"),
     }
 }

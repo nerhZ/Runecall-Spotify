@@ -41,12 +41,15 @@ pub const CACHE_ALBUMS: &str = "spotify:v1:saved_albums";
 pub const CACHE_TOP_TRACKS: &str = "spotify:v1:top_tracks";
 pub const CACHE_RECENT: &str = "spotify:v1:recently_played";
 pub const CACHE_LIKED: &str = "spotify:v1:liked_tracks";
-pub const CACHE_KEYS: [&str; 5] = [
+pub const CACHE_LAST_PLAYBACK: &str = "spotify:v1:last_playback";
+pub const CACHE_LAST_PLAYBACK_TTL_SECS: u64 = 86_400;
+pub const CACHE_KEYS: [&str; 6] = [
     CACHE_PLAYLISTS,
     CACHE_ALBUMS,
     CACHE_TOP_TRACKS,
     CACHE_RECENT,
     CACHE_LIKED,
+    CACHE_LAST_PLAYBACK,
 ];
 pub const NO_DEVICE_MESSAGE: &str =
     "No active Spotify Connect device - open Spotifast / Soloist or Spotify";
@@ -454,6 +457,11 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
 
     pub fn get_player(&mut self) -> Result<Option<Playback>, ApiError> {
         let raw: Option<RawPlayback> = self.get_json("/v1/me/player")?;
+        Ok(raw.map(parse_playback))
+    }
+
+    pub fn get_currently_playing(&mut self) -> Result<Option<Playback>, ApiError> {
+        let raw: Option<RawPlayback> = self.get_json("/v1/me/player/currently-playing")?;
         Ok(raw.map(parse_playback))
     }
 

@@ -1125,19 +1125,9 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
     let playback = playback?;
     let track = playback.item.as_ref()?;
     let artist = track.artist_line();
-    let subtitle = if track.duration_ms > 0 {
-        format!(
-            "{} · {} / {}",
-            artist,
-            format_duration(playback.progress_ms),
-            format_duration(track.duration_ms)
-        )
-    } else {
-        artist
-    };
     let mut bar = StatusBar::new(track.name.clone())
         .icon(status_icon(track.image_url.as_deref()))
-        .subtitle(subtitle)
+        .subtitle(artist)
         .activity(StatusActivity::Equalizer {
             active: playback.is_playing,
         })
@@ -1146,7 +1136,10 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
         .action(status_next_action());
     if track.duration_ms > 0 {
         let progress = (playback.progress_ms as f32 / track.duration_ms as f32).clamp(0.0, 1.0);
-        bar = bar.progress(progress);
+        bar = bar
+            .progress(progress)
+            .elapsed_secs(playback.progress_ms / 1000)
+            .total_secs(track.duration_ms / 1000);
         if playback.is_playing {
             bar = bar.progress_per_sec(1000.0 / track.duration_ms as f32);
         }

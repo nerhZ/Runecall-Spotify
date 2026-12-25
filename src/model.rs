@@ -288,7 +288,8 @@ impl Device {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Playback {
     pub is_playing: bool,
     pub progress_ms: u64,

@@ -609,7 +609,12 @@ impl SpotifyPlugin {
         {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
             match spotify.get_player() {
-                Ok(value) => playback = value,
+                Ok(Some(value)) => playback = Some(value),
+                Ok(None) => match spotify.get_currently_playing() {
+                    Ok(Some(value)) => playback = Some(value),
+                    Err(issue) if issue.is_unauthorized() => return Err(issue),
+                    _ => {}
+                },
                 Err(issue) if issue.is_unauthorized() => return Err(issue),
                 Err(issue) => error = Some(issue.message),
             }
@@ -646,6 +651,45 @@ impl SpotifyPlugin {
             && let Some(tracks) = top.as_ref()
         {
             api::cache_write(host, api::CACHE_TOP_TRACKS, tracks);
+        }
+
+        if playback.is_none() {
+            let preferred = self.config.preferred_device.clone();
+            let devices = {
+                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                spotify.get_devices()
+            };
+            if let Ok(devices) = devices
+                && let Some(device) = connect::rank_target_devices(&devices, &preferred, false)
+                    .into_iter()
+                    .next()
+            {
+                if let Some(mut cached) =
+                    api::cache_read::<Playback>(host, api::CACHE_LAST_PLAYBACK)
+                    && cached.item.is_some()
+                {
+                    cached.is_playing = false;
+                    cached.device = Some(device);
+                    playback = Some(cached);
+                } else if let Some(track) = recent.as_ref().and_then(|tracks| tracks.first()) {
+                    playback = Some(Playback {
+                        is_playing: false,
+                        progress_ms: 0,
+                        device: Some(device),
+                        item: Some(track.clone()),
+                        ..Playback::default()
+                    });
+                }
+            }
+        } else if let Some(current) = playback.as_ref()
+            && current.item.is_some()
+            && let Ok(raw) = serde_json::to_string(current)
+        {
+            let _ = host.cache_set(
+                api::CACHE_LAST_PLAYBACK,
+                raw,
+                api::CACHE_LAST_PLAYBACK_TTL_SECS,
+            );
         }
 
         self.playback = playback;
@@ -1264,6 +1308,16 @@ impl SpotifyPlugin {
         };
         match fetched {
             Ok(playback) => {
+                if let Some(current) = playback.as_ref()
+                    && current.item.is_some()
+                    && let Ok(raw) = serde_json::to_string(current)
+                {
+                    let _ = host.cache_set(
+                        api::CACHE_LAST_PLAYBACK,
+                        raw,
+                        api::CACHE_LAST_PLAYBACK_TTL_SECS,
+                    );
+                }
                 self.playback = playback;
                 if let Err(error) = self.resolve_playing_context(host) {
                     eprintln!("{PROGRAM_NAME}: failed to resolve playing context: {error}");
