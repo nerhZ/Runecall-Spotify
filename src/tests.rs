@@ -1598,7 +1598,8 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
     let album_item = &grid.sections[0].items[0];
     assert_eq!(album_item.title, "Hurry Up, We're Dreaming");
     let active_badge = album_item.badge.as_ref().unwrap();
-    assert_eq!(active_badge.text.as_deref(), Some("Paused"));
+    // Playing a playlist must not badge an album in Saved Albums as active.
+    assert_eq!(active_badge.text.as_deref(), Some("2011"));
     assert_eq!(active_badge.tone, Tone::Muted);
     let album_actions = panel_actions(album_item.actions.as_ref().unwrap());
     assert_eq!(album_actions[0].id, "open-album");
@@ -3566,6 +3567,7 @@ fn status_playback(
             external_url: None,
             is_episode: false,
             track_number: 1,
+            playlist_position: None,
         }),
         context_type: None,
         context_uri: None,
@@ -3986,16 +3988,15 @@ fn playlist_and_saved_album_grids_promote_active_items_with_badges() {
     let grid = expect_grid(&grid_frame);
     let first = &grid.sections[0].items[0];
     let second = &grid.sections[0].items[1];
-    assert_eq!(first.title, "Hurry Up, We're Dreaming");
-    assert_eq!(second.title, "Random Access Memories");
-    let badge = first.badge.as_ref().expect("paused badge");
-    assert_eq!(badge.text.as_deref(), Some("Paused"));
-    assert_eq!(badge.tone, Tone::Muted);
+    // Playing a playlist must not promote or badge an album in Saved Albums.
+    assert_eq!(first.title, "Random Access Memories");
+    assert_eq!(second.title, "Hurry Up, We're Dreaming");
+    assert_eq!(first.badge.as_ref().unwrap().text.as_deref(), Some("2013"));
     assert_eq!(
         panel_actions(first.actions.as_ref().unwrap())[0].id,
         "open-album"
     );
-    assert_eq!(second.badge.as_ref().unwrap().text.as_deref(), Some("2013"));
+    assert_eq!(second.badge.as_ref().unwrap().text.as_deref(), Some("2011"));
 }
 
 #[test]
@@ -5402,7 +5403,8 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
     fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=0", 204);
     fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=20000", 204);
     fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=100", 204);
-    fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=90", 204);
+    // Live player still reports 95%, so -10% requests 85%.
+    fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=85", 204);
     let mut harness = initialized(fake);
     harness.open("library", "", json!({}));
 
@@ -5457,7 +5459,7 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
     );
     assert_eq!(
         vol_down.toast.as_ref().unwrap().message.as_deref(),
-        Some("90%")
+        Some("85%")
     );
 }
 
@@ -5645,6 +5647,235 @@ fn playback_track_transition_records_previous_track_and_refreshes_home() {
         .find(|section| section.title.as_deref() == Some("Recently Played"))
         .expect("recently played section");
     assert_eq!(recent_section.items[0].title, "Song A");
+}
+
+#[test]
+fn disconnect_clears_local_recent_history_and_root_index() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    let local_recent = vec![Track {
+        id: "old-1".to_string(),
+        name: "Old Track".to_string(),
+        uri: "spotify:track:old-1".to_string(),
+        ..Track::default()
+    }];
+    fake.cache.insert(
+        api::CACHE_LOCAL_RECENT.to_string(),
+        serde_json::to_string(&local_recent).unwrap(),
+    );
+    fake.respond_json_path("GET", "/v1/me/player", json!({}));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    let disconnected = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "account",
+        "disconnect",
+        json!({}),
+    );
+    assert_eq!(
+        disconnected.toast.as_ref().unwrap().title,
+        "Disconnected from Spotify"
+    );
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert!(plugin.local_recent.is_empty());
+    assert!(plugin.played_history.is_empty());
+}
+
+#[test]
+fn unauthorized_on_pushed_view_emits_pop_to_root_before_setup() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", json!({}));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path("GET", "/v1/me/player/devices", json!({ "devices": [] }));
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "switch-device",
+        json!({}),
+    );
+    assert_eq!(pushed.nav, NavDirective::Replace);
+
+    harness
+        .fake
+        .respond_status_path("GET", "/v1/me/player/devices", 401);
+    harness.clear_captures();
+
+    let frame = harness.action(
+        "library",
+        VIEW_DEVICES,
+        "refresh-devices",
+        "refresh-devices",
+        json!({}),
+    );
+    assert_eq!(frame.nav, NavDirective::Replace);
+    assert_eq!(
+        harness.rendered().first().map(|emitted| emitted.nav),
+        Some(NavDirective::PopToRoot)
+    );
+}
+
+#[test]
+fn non_device_404_does_not_trigger_device_transfers() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("PUT", "/v1/me/player/play", 404);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        json!({
+            "devices": [{
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "is_restricted": false,
+                "volume_percent": 60
+            }]
+        }),
+    );
+    let mut harness = initialized(fake);
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "item-1",
+        "play-track",
+        json!({ "uri": "spotify:track:missing", "name": "Missing" }),
+    );
+    assert_eq!(
+        frame.toast.as_ref().unwrap().title,
+        "Spotify item not found"
+    );
+    assert!(
+        !harness
+            .fake
+            .http_requests
+            .iter()
+            .any(|req| { req.method == "PUT" && req.url.ends_with("/v1/me/player") })
+    );
+}
+
+#[test]
+fn adjust_volume_reads_live_device_volume_from_player() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 1000,
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 80
+            },
+            "item": {
+                "id": "t-1",
+                "name": "Track",
+                "uri": "spotify:track:t-1",
+                "duration_ms": 180000,
+                "artists": [{ "id": "a-1", "name": "Artist" }],
+                "album": { "id": "al-1", "name": "Album", "images": [] }
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=30", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    // Live player now reports 20% instead of the cached 80%; +10% must send 30%.
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 2000,
+            "device": {
+                "id": "dev-1",
+                "name": "Spotifast",
+                "type": "Computer",
+                "is_active": true,
+                "volume_percent": 20
+            },
+            "item": {
+                "id": "t-1",
+                "name": "Track",
+                "uri": "spotify:track:t-1",
+                "duration_ms": 180000,
+                "artists": [{ "id": "a-1", "name": "Artist" }],
+                "album": { "id": "al-1", "name": "Album", "images": [] }
+            }
+        }),
+    );
+
+    let vol_up = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-vol-up",
+        json!({}),
+    );
+    assert_eq!(
+        vol_up.toast.as_ref().unwrap().message.as_deref(),
+        Some("30%")
+    );
+}
+
+#[test]
+fn playlist_tracks_preserve_original_slot_position_after_null_entry() {
+    let raw = json!({
+        "offset": 10,
+        "total": 13,
+        "items": [
+            null,
+            { "item": { "id": "t-1", "name": "After Null", "uri": "spotify:track:t-1" } },
+            { "track": { "id": "t-2", "name": "Third Slot", "uri": "spotify:track:t-2" } }
+        ]
+    });
+    let parsed: model::RawPaging<Option<model::RawPlaylistTrack>> =
+        serde_json::from_value(raw).unwrap();
+    let page = model::parse_playlist_tracks(parsed, 10);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].playlist_position, Some(11));
+    assert_eq!(page.items[1].playlist_position, Some(12));
 }
 
 trait GridViewTestExt {

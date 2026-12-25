@@ -61,9 +61,15 @@ pub const PLAYLIST_ITEMS_FORBIDDEN_MESSAGE: &str = "Spotify Developer Mode may r
 
 pub(crate) fn error_indicates_failed_refresh(error: &SdkError) -> bool {
     let message = error.to_string().to_ascii_lowercase();
-    ["invalid_grant", "http 400", "http 401", "refresh"]
-        .iter()
-        .any(|needle| message.contains(needle))
+    [
+        "invalid_grant",
+        "invalid_token",
+        "revoked",
+        "http 400",
+        "http 401",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn playlist_items_path(playlist_id: &str, offset: usize, limit: usize) -> String {
@@ -237,7 +243,9 @@ impl ApiError {
     pub fn is_no_active_device(&self) -> bool {
         matches!(
             self.kind,
-            ApiErrorKind::NotFound { .. } | ApiErrorKind::NoActiveDevice
+            ApiErrorKind::NotFound {
+                no_active_device: true
+            } | ApiErrorKind::NoActiveDevice
         )
     }
 
@@ -319,12 +327,9 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
                 self.token = None;
                 Err(ApiError::unauthorized(SESSION_EXPIRED_MESSAGE))
             }
-            Err(error) if force_refresh => {
-                self.token = None;
-                Err(ApiError::unauthorized(format!(
-                    "Spotify token refresh failed. Reconnect your account. ({error})"
-                )))
-            }
+            Err(error) if force_refresh => Err(ApiError::network(format!(
+                "Could not refresh the Spotify token: {error}"
+            ))),
             Err(error) => Err(ApiError::network(format!(
                 "Could not read the Spotify token: {error}"
             ))),
@@ -515,7 +520,8 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
 
     pub fn top_tracks(&mut self, limit: usize) -> Result<Vec<Track>, ApiError> {
         let path = format!("/v1/me/top/tracks?limit={limit}&time_range=medium_term");
-        let raw: RawPaging<RawTrack> = Self::require_json(self.get_json(&path)?, "top tracks")?;
+        let raw: RawPaging<Option<RawTrack>> =
+            Self::require_json(self.get_json(&path)?, "top tracks")?;
         Ok(parse_top_tracks(raw))
     }
 
@@ -901,15 +907,45 @@ mod tests {
 
         for message in [
             "OAuth refresh failed: invalid_grant",
+            "OAuth error: invalid_token",
+            "Token was revoked by user",
             "Token endpoint returned HTTP 400",
             "Refresh request failed with http 401",
-            "Could not refresh Spotify token",
         ] {
             let error = SdkError::Rpc(RpcError::new(ERR_HOST_SERVICE, message));
             assert!(error_indicates_failed_refresh(&error), "{message}");
         }
 
-        let network = SdkError::Rpc(RpcError::new(ERR_HOST_SERVICE, "network unreachable"));
-        assert!(!error_indicates_failed_refresh(&network));
+        for transient in [
+            "network unreachable",
+            "OAuth token refresh failed: connection timed out",
+            "Could not refresh token: DNS lookup failed",
+            "token refresh HTTP 503",
+        ] {
+            let error = SdkError::Rpc(RpcError::new(ERR_HOST_SERVICE, transient));
+            assert!(!error_indicates_failed_refresh(&error), "{transient}");
+        }
+    }
+
+    #[test]
+    fn is_no_active_device_ignores_non_device_404s() {
+        let missing_track = ApiError::new(
+            ApiErrorKind::NotFound {
+                no_active_device: false,
+            },
+            "Resource not found",
+        );
+        assert!(!missing_track.is_no_active_device());
+
+        let no_active = ApiError::new(
+            ApiErrorKind::NotFound {
+                no_active_device: true,
+            },
+            "Player command failed: No active device found",
+        );
+        assert!(no_active.is_no_active_device());
+        assert!(
+            ApiError::new(ApiErrorKind::NoActiveDevice, "No active device").is_no_active_device()
+        );
     }
 }

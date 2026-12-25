@@ -17,6 +17,7 @@ pub struct Track {
     pub external_url: Option<String>,
     pub is_episode: bool,
     pub track_number: u32,
+    pub playlist_position: Option<usize>,
 }
 
 impl Track {
@@ -405,6 +406,7 @@ pub(crate) struct RawTrack {
     name: Option<String>,
     uri: Option<String>,
     duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     explicit: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     artists: Vec<RawArtist>,
@@ -439,7 +441,7 @@ pub(crate) struct RawAlbum {
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     copyrights: Vec<RawCopyright>,
-    tracks: Option<RawPaging<RawTrack>>,
+    tracks: Option<RawPaging<Option<RawTrack>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -486,7 +488,9 @@ pub(crate) struct RawDevice {
     name: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_active: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_restricted: bool,
     volume_percent: Option<u32>,
 }
@@ -502,8 +506,10 @@ pub(crate) struct RawContext {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawPlayback {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_playing: bool,
     progress_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     shuffle_state: bool,
     repeat_state: Option<String>,
     device: Option<RawDevice>,
@@ -549,7 +555,7 @@ pub(crate) struct RawPlayedItem {
 #[serde(default)]
 pub(crate) struct RawArtistTopTracks {
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    tracks: Vec<RawTrack>,
+    tracks: Vec<Option<RawTrack>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -640,6 +646,7 @@ fn parse_track(raw: &RawTrack) -> Track {
         external_url,
         is_episode,
         track_number: raw.track_number.unwrap_or(0),
+        playlist_position: None,
     }
 }
 
@@ -859,6 +866,7 @@ pub(crate) fn parse_album_detail(raw: RawAlbum) -> AlbumDetail {
             let tracks = page
                 .items
                 .iter()
+                .flatten()
                 .map(|raw_track| {
                     let mut track = parse_track(raw_track);
                     inherit_album_track_metadata(&mut track, &album);
@@ -921,9 +929,35 @@ pub(crate) fn parse_playlist_tracks(
     raw: RawPaging<Option<RawPlaylistTrack>>,
     requested_offset: usize,
 ) -> Page<Track> {
-    to_page(raw, requested_offset, |entry| {
-        entry.and_then(|item| item.item.or(item.track).as_ref().map(parse_track))
-    })
+    let next_offset = raw
+        .next
+        .as_deref()
+        .filter(|next| !next.is_empty())
+        .map(|next| {
+            query_offset(next)
+                .unwrap_or_else(|| raw.offset.unwrap_or(requested_offset) + raw.items.len())
+        });
+    let base_offset = raw.offset.unwrap_or(requested_offset);
+    let total = raw.total;
+    let items: Vec<Track> = raw
+        .items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot_idx, entry)| {
+            entry.and_then(|item| {
+                item.item.or(item.track).as_ref().map(|raw_track| {
+                    let mut track = parse_track(raw_track);
+                    track.playlist_position = Some(base_offset + slot_idx);
+                    track
+                })
+            })
+        })
+        .collect();
+    Page {
+        total: total.unwrap_or(items.len()),
+        items,
+        next_offset,
+    }
 }
 
 pub(crate) fn parse_playlists(
@@ -942,8 +976,8 @@ pub(crate) fn parse_recently_played(raw: RawRecentlyPlayed) -> Vec<Track> {
         .collect()
 }
 
-pub(crate) fn parse_top_tracks(raw: RawPaging<RawTrack>) -> Vec<Track> {
-    raw.items.iter().map(parse_track).collect()
+pub(crate) fn parse_top_tracks(raw: RawPaging<Option<RawTrack>>) -> Vec<Track> {
+    raw.items.iter().flatten().map(parse_track).collect()
 }
 
 pub(crate) fn parse_artist(raw: RawArtist) -> Artist {
@@ -955,7 +989,7 @@ pub(crate) fn parse_artist_albums(raw: RawPaging<Option<RawAlbum>>) -> Vec<Album
 }
 
 pub(crate) fn parse_artist_top_tracks(raw: RawArtistTopTracks) -> Vec<Track> {
-    raw.tracks.iter().map(parse_track).collect()
+    raw.tracks.iter().flatten().map(parse_track).collect()
 }
 
 #[cfg(test)]

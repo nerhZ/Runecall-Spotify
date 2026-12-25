@@ -281,7 +281,6 @@ where
     let max_pages = MAX_AUTO_LOAD_ITEMS / api::PAGE_SIZE;
     while let Some(offset) = page.next_offset {
         if page.items.len() >= MAX_AUTO_LOAD_ITEMS || pages_fetched >= max_pages {
-            page.next_offset = None;
             break;
         }
         match fetch(offset) {
@@ -290,10 +289,11 @@ where
                 let remaining = MAX_AUTO_LOAD_ITEMS.saturating_sub(page.items.len());
                 let capped = next_page.items.len() > remaining;
                 let fresh_items: Vec<T> = next_page.items.into_iter().take(remaining).collect();
+                let added = fresh_items.len();
                 page.items.extend(fresh_items);
                 page.total = next_page.total.max(page.items.len());
-                page.next_offset = if capped || page.items.len() >= MAX_AUTO_LOAD_ITEMS {
-                    None
+                page.next_offset = if capped {
+                    Some(offset + added)
                 } else {
                     next_page.next_offset
                 };
@@ -540,8 +540,14 @@ impl SpotifyPlugin {
             );
         }
         if let Some(home) = self.library.home.as_mut() {
-            home.recently_played
-                .retain(|existing| existing.id != track.id);
+            let current_id = self
+                .playback
+                .as_ref()
+                .and_then(|p| p.item.as_ref())
+                .map(|t| t.id.as_str());
+            home.recently_played.retain(|existing| {
+                existing.id != track.id && Some(existing.id.as_str()) != current_id
+            });
             home.recently_played.insert(0, track);
             home.recently_played.truncate(10);
         }
@@ -581,11 +587,31 @@ impl SpotifyPlugin {
         }
     }
 
-    fn reconnect_frame(&mut self, _host: &mut HostClient<'_>, error: &ApiError) -> RenderFrame {
-        let target = self.reconnect_target();
-        self.connected = false;
+    fn clear_session_state(&mut self) {
+        self.library = LibraryState::fresh("");
         self.playback = None;
         self.playing_context = None;
+        self.playlist_cache.clear();
+        self.played_history.clear();
+        self.local_recent.clear();
+        self.devices.clear();
+        self.devices_error = None;
+        self.now_playing_error = None;
+        self.setup_field_error = None;
+    }
+
+    fn reconnect_frame(&mut self, host: &mut HostClient<'_>, error: &ApiError) -> RenderFrame {
+        let target = self.reconnect_target();
+        if self.nav_stack.len() > 1
+            && let Err(pop_err) = host.emit_render(&RenderFrame::pop_to_root())
+        {
+            eprintln!(
+                "{PROGRAM_NAME}: failed to emit pop_to_root before reconnect frame: {pop_err}"
+            );
+        }
+        api::clear_user_cache(host);
+        self.connected = false;
+        self.clear_session_state();
         let frame = self.show_setup(target, None);
         frame
             .with_toast(toast_for_api_error(error))
@@ -2067,8 +2093,14 @@ impl SpotifyPlugin {
                 let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
                 spotify.recently_played(10)
             };
-            if let Ok(tracks) = fetched {
-                push_unique_tracks(&mut candidates, &mut seen_ids, tracks);
+            match fetched {
+                Ok(tracks) => push_unique_tracks(&mut candidates, &mut seen_ids, tracks),
+                Err(error) if error.is_unauthorized() => {
+                    return Some(self.action_error_frame(host, &error));
+                }
+                Err(error) => {
+                    eprintln!("{PROGRAM_NAME}: standalone skip recent fetch failed: {error}");
+                }
             }
         }
 
@@ -2119,6 +2151,7 @@ impl SpotifyPlugin {
                     playback.progress_ms = 0;
                     playback.context_uri = None;
                 }
+                self.record_recent_track(host, current.clone());
                 self.playing_context = None;
                 self.finish_playback_action_without_refetch(
                     host,
@@ -2226,7 +2259,12 @@ impl SpotifyPlugin {
         let result = match first_result {
             Err(first_error)
                 if !first_error.is_unauthorized()
-                    && !matches!(first_error.kind, ApiErrorKind::RateLimited { .. }) =>
+                    && !matches!(
+                        first_error.kind,
+                        ApiErrorKind::RateLimited { .. }
+                            | ApiErrorKind::NoDevice
+                            | ApiErrorKind::Network
+                    ) =>
             {
                 // On Spotifast / Spotify Connect, the first `previous` call can return an error
                 // while still rewinding to 0:00, making the second call step back cleanly.
@@ -2281,6 +2319,9 @@ impl SpotifyPlugin {
                                     playback.is_playing = true;
                                     playback.progress_ms = 0;
                                     playback.context_uri = None;
+                                }
+                                if let Some(current) = before_track.as_ref() {
+                                    self.record_recent_track(host, current.clone());
                                 }
                                 self.playing_context = None;
                                 self.finish_playback_action_without_refetch(
@@ -2419,12 +2460,42 @@ impl SpotifyPlugin {
     fn handle_adjust_volume(&mut self, host: &mut HostClient<'_>, delta: i32) -> RenderFrame {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
-        let current_vol = self
-            .playback
-            .as_ref()
-            .and_then(|p| p.device.as_ref())
-            .and_then(|d| d.volume_percent)
-            .unwrap_or(50);
+        let (fresh_player, current_vol) = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            match spotify.get_player() {
+                Ok(Some(player)) => {
+                    let vol = player.device.as_ref().and_then(|d| d.volume_percent);
+                    (Some(player), Ok(vol))
+                }
+                Ok(None) => match spotify.get_devices() {
+                    Ok(devices) => {
+                        let vol = connect::rank_target_devices(&devices, &preferred, false)
+                            .into_iter()
+                            .next()
+                            .and_then(|d| d.volume_percent);
+                        (None, Ok(vol))
+                    }
+                    Err(error) => (None, Err(error)),
+                },
+                Err(error) => (None, Err(error)),
+            }
+        };
+        let current_vol = match current_vol {
+            Ok(Some(vol)) => vol,
+            Ok(None) => {
+                if let Some(player) = fresh_player {
+                    self.playback = Some(player);
+                }
+                return views::apply_status_bar(
+                    RenderFrame::noop().with_toast(error_toast(
+                        "Volume Unavailable",
+                        "Active device does not report adjustable volume.",
+                    )),
+                    self.playback.as_ref(),
+                );
+            }
+            Err(error) => return self.action_error_frame(host, &error),
+        };
         let next_vol = (current_vol as i32 + delta).clamp(0, 100) as u32;
         let result = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
@@ -2432,7 +2503,12 @@ impl SpotifyPlugin {
         };
         match result {
             Ok(_) => {
-                if let Some(playback) = self.playback.as_mut()
+                if let Some(mut player) = fresh_player {
+                    if let Some(device) = player.device.as_mut() {
+                        device.volume_percent = Some(next_vol);
+                    }
+                    self.playback = Some(player);
+                } else if let Some(playback) = self.playback.as_mut()
                     && let Some(device) = playback.device.as_mut()
                 {
                     device.volume_percent = Some(next_vol);
@@ -2459,19 +2535,22 @@ impl SpotifyPlugin {
                         .unwrap_or(false);
                     if was_playing {
                         connect::pause_with_recovery(&mut spotify, &preferred)
-                            .map(|outcome| (true, outcome))
+                            .map(|outcome| (true, playback, outcome))
                     } else {
                         connect::play_with_recovery(&mut spotify, None, &preferred)
-                            .map(|outcome| (false, outcome))
+                            .map(|outcome| (false, playback, outcome))
                     }
                 }
                 Err(error) => Err(error),
             }
         };
         match result {
-            Ok((was_playing, outcome)) => {
-                if let Some(playback) = self.playback.as_mut() {
-                    playback.is_playing = !was_playing;
+            Ok((was_playing, fresh_playback, outcome)) => {
+                if let Some(mut fresh) = fresh_playback {
+                    fresh.is_playing = !was_playing;
+                    self.playback = Some(fresh);
+                } else if !was_playing {
+                    self.refresh_playback_after_change(host, None);
                 }
                 let toast = if was_playing {
                     playback_paused_toast(&outcome)
@@ -2793,15 +2872,9 @@ impl SpotifyPlugin {
             }
         }
         api::clear_user_cache(host);
+        let _ = host.index_replace(Vec::new());
         self.connected = false;
-        self.library = LibraryState::fresh("");
-        self.playback = None;
-        self.playing_context = None;
-        self.playlist_cache.clear();
-        self.devices.clear();
-        self.devices_error = None;
-        self.now_playing_error = None;
-        self.setup_field_error = None;
+        self.clear_session_state();
         let frame = self.show_setup(RootKind::Account, None);
         frame
             .with_toast(success_toast(
@@ -3375,7 +3448,11 @@ impl Plugin for SpotifyPlugin {
                 if let Err(error) = self.ensure_current_tab_loaded(host) {
                     return Ok(self.reconnect_frame(host, &error));
                 }
-                Ok(self.library_root_frame())
+                let mut frame = self.library_root_frame();
+                if params.query.ends_with(char::is_whitespace) && !raw_query.is_empty() {
+                    frame = frame.with_search_text(params.query);
+                }
+                Ok(frame)
             }
             tab => {
                 if let Err(error) = self.ensure_current_tab_loaded(host) {
@@ -3742,11 +3819,7 @@ impl Plugin for SpotifyPlugin {
 
     fn shutdown(&mut self, _host: &mut HostClient<'_>) -> Result<(), SdkError> {
         self.nav_stack.clear();
-        self.library = LibraryState::fresh("");
-        self.playback = None;
-        self.playing_context = None;
-        self.playlist_cache.clear();
-        self.devices.clear();
+        self.clear_session_state();
         Ok(())
     }
 }

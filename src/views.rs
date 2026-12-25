@@ -894,11 +894,14 @@ fn is_active_album(
     {
         return true;
     }
-    playback
-        .item
-        .as_ref()
-        .and_then(|track| track.album_id.as_deref())
-        == Some(album.id.as_str())
+    if matches!(playback.context_type.as_deref(), None | Some("album")) {
+        return playback
+            .item
+            .as_ref()
+            .and_then(|track| track.album_id.as_deref())
+            == Some(album.id.as_str());
+    }
+    false
 }
 
 fn album_detail_content(album: &Album) -> DetailContent {
@@ -1183,11 +1186,13 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
         .action(status_volume_down_action())
         .action(status_volume_up_action());
     if track.duration_ms > 0 {
+        let total_secs = track.duration_ms / 1000;
+        let elapsed_secs = (playback.progress_ms / 1000).min(total_secs);
         let progress = (playback.progress_ms as f32 / track.duration_ms as f32).clamp(0.0, 1.0);
         bar = bar
             .progress(progress)
-            .elapsed_secs(playback.progress_ms / 1000)
-            .total_secs(track.duration_ms / 1000);
+            .elapsed_secs(elapsed_secs)
+            .total_secs(total_secs);
         if playback.is_playing {
             bar = bar.progress_per_sec(1000.0 / track.duration_ms as f32);
         }
@@ -3043,7 +3048,8 @@ pub fn build_playlist_view(
 
     let mut items = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
-        let mut actions = context_track_actions(track, &playlist_uri, index, true);
+        let slot = track.playlist_position.unwrap_or(index);
+        let mut actions = context_track_actions(track, &playlist_uri, slot, true);
         actions.push(play_full_action.clone());
         let mut item = track_item(
             format!("{view_id}-track-{index}"),
