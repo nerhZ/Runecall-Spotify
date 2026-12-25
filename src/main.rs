@@ -419,6 +419,19 @@ impl SpotifyPlugin {
         }
     }
 
+    fn pop_pushed_loading_before_reconnect(
+        &mut self,
+        host: &mut HostClient<'_>,
+        loading_pushed: bool,
+    ) {
+        if !loading_pushed {
+            return;
+        }
+        if let Err(error) = host.emit_render(&RenderFrame::pop_to_root()) {
+            eprintln!("{PROGRAM_NAME}: failed to emit pop_to_root before reconnect frame: {error}");
+        }
+    }
+
     fn library_error_message(&self) -> Option<String> {
         match self.library.tab {
             LibraryTab::Search if self.library.query.trim().is_empty() => {
@@ -890,7 +903,10 @@ impl SpotifyPlugin {
                 });
                 finalize_push(loading_pushed, views::build_album_tracks_view(&detail))
             }
-            Err(error) if error.is_unauthorized() => self.reconnect_frame(host, &error),
+            Err(error) if error.is_unauthorized() => {
+                self.pop_pushed_loading_before_reconnect(host, loading_pushed);
+                self.reconnect_frame(host, &error)
+            }
             Err(error) => {
                 self.nav_stack.push(ViewContext::Album {
                     view_id: view_id.clone(),
@@ -932,7 +948,10 @@ impl SpotifyPlugin {
                 });
                 finalize_push(loading_pushed, views::build_album_detail_view(&detail))
             }
-            Err(error) if error.is_unauthorized() => self.reconnect_frame(host, &error),
+            Err(error) if error.is_unauthorized() => {
+                self.pop_pushed_loading_before_reconnect(host, loading_pushed);
+                self.reconnect_frame(host, &error)
+            }
             Err(error) => {
                 self.nav_stack.push(ViewContext::AlbumDetail {
                     view_id: view_id.clone(),
@@ -1001,7 +1020,10 @@ impl SpotifyPlugin {
                     ),
                 )
             }
-            Err(error) if error.is_unauthorized() => self.reconnect_frame(host, &error),
+            Err(error) if error.is_unauthorized() => {
+                self.pop_pushed_loading_before_reconnect(host, loading_pushed);
+                self.reconnect_frame(host, &error)
+            }
             Err(error) => {
                 self.nav_stack.push(ViewContext::Playlist {
                     view_id: view_id.clone(),
@@ -1048,7 +1070,10 @@ impl SpotifyPlugin {
                     views::build_artist_view(&artist, &top_tracks, &albums),
                 )
             }
-            Err(error) if error.is_unauthorized() => self.reconnect_frame(host, &error),
+            Err(error) if error.is_unauthorized() => {
+                self.pop_pushed_loading_before_reconnect(host, loading_pushed);
+                self.reconnect_frame(host, &error)
+            }
             Err(error) => {
                 self.nav_stack.push(ViewContext::Artist {
                     view_id: view_id.clone(),
@@ -1062,6 +1087,7 @@ impl SpotifyPlugin {
     fn push_devices(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         let loading_pushed = self.emit_push_loading(host, views::build_devices_loading_view());
         if let Err(error) = self.refresh_devices_data(host) {
+            self.pop_pushed_loading_before_reconnect(host, loading_pushed);
             return self.reconnect_frame(host, &error);
         }
         self.nav_stack.push(ViewContext::Devices);

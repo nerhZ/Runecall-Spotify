@@ -2090,7 +2090,7 @@ pub fn build_artist_view(artist: &Artist, top_tracks: &[Track], albums: &[Album]
             format!("{view_id}-track-{index}"),
             track,
             Some(index as u32 + 1),
-            context_track_actions(track, &artist_uri, index, true),
+            single_track_actions(track, false),
         ));
     }
     if let Some(section) = list_section(

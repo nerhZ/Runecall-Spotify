@@ -1853,6 +1853,123 @@ fn second_401_returns_reconnect_form_with_error_toast() {
     );
 }
 
+fn push_frame_is_loading(frame: &RenderFrame) -> bool {
+    if frame.nav != NavDirective::Push {
+        return false;
+    }
+    match frame.view.as_ref() {
+        Some(View::List(view)) => view.is_loading,
+        Some(View::Grid(view)) => view.is_loading,
+        Some(View::Detail(view)) => view.is_loading,
+        Some(View::Form(view)) => view.is_loading,
+        None => false,
+    }
+}
+
+fn assert_push_unauthorized_pops_to_root(action_id: &str, payload: Value, failing_path: &str) {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let url = spotify_url(failing_path);
+    let expired =
+        json!({ "error": { "status": 401, "message": "The access token expired" } }).to_string();
+    fake.set_http("GET", &url, 401, BTreeMap::new(), expired.clone());
+    fake.push_http("GET", &url, 401, BTreeMap::new(), expired);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.notifications.clear();
+    harness.fake.http_requests.clear();
+
+    let frame = harness.action("library", VIEW_LIBRARY_SEARCH, "item-0", action_id, payload);
+    assert_eq!(frame.nav, NavDirective::Replace);
+    let form = expect_form(&frame);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    let toast = frame.toast.as_ref().expect("reconnect toast");
+    assert_eq!(toast.title, "Spotify session expired");
+    assert_eq!(toast.style, ToastStyle::Error);
+
+    let rendered = harness.rendered();
+    let loading_index = rendered
+        .iter()
+        .position(push_frame_is_loading)
+        .unwrap_or_else(|| panic!("{action_id}: missing loading push frame"));
+    let pop_index = rendered
+        .iter()
+        .position(|frame| frame.nav == NavDirective::PopToRoot && frame.view.is_none())
+        .unwrap_or_else(|| panic!("{action_id}: missing pop_to_root frame"));
+    assert!(
+        loading_index < pop_index,
+        "{action_id}: pop_to_root must be emitted after the loading push"
+    );
+    assert_eq!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .filter(|request| request.url == url)
+            .count(),
+        2,
+        "{action_id}: expected one transparent 401 retry"
+    );
+
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert_eq!(plugin.nav_stack.len(), 1);
+    assert_eq!(plugin.root_view_id(), VIEW_ACCOUNT);
+    assert!(matches!(
+        plugin.nav_stack[0],
+        ViewContext::Root(RootContext {
+            kind: RootKind::Account
+        })
+    ));
+}
+
+#[test]
+fn pushed_view_unauthorized_pops_to_root_before_reconnect_form() {
+    assert_push_unauthorized_pops_to_root(
+        "open-album",
+        json!({
+            "id": "album-1",
+            "title": "Hurry Up, We're Dreaming",
+            "uri": "spotify:album:album-1",
+            "image_url": "https://i.scdn.co/image/album-1.jpg"
+        }),
+        "/v1/albums/album-1",
+    );
+    assert_push_unauthorized_pops_to_root(
+        "album-details",
+        json!({
+            "id": "album-1",
+            "title": "Hurry Up, We're Dreaming",
+            "uri": "spotify:album:album-1",
+            "image_url": "https://i.scdn.co/image/album-1.jpg"
+        }),
+        "/v1/albums/album-1",
+    );
+    assert_push_unauthorized_pops_to_root(
+        "open-playlist",
+        json!({
+            "id": "playlist-1",
+            "title": "Focus Flow",
+            "uri": "spotify:playlist:playlist-1",
+            "image_url": "https://i.scdn.co/image/playlist-1.jpg"
+        }),
+        "/v1/playlists/playlist-1/tracks?limit=50&offset=0",
+    );
+    assert_push_unauthorized_pops_to_root(
+        "open-artist",
+        json!({
+            "id": "artist-1",
+            "title": "Daft Punk",
+            "uri": "spotify:artist:artist-1",
+            "image_url": "https://i.scdn.co/image/artist-1.jpg"
+        }),
+        "/v1/artists/artist-1",
+    );
+    assert_push_unauthorized_pops_to_root("switch-device", json!({}), "/v1/me/player/devices");
+}
+
 #[test]
 fn idle_now_playing_lists_spotifast_soloist_devices_on_204() {
     let mut fake = FakeHost::default();
@@ -2327,11 +2444,12 @@ fn artist_view_loads_top_tracks_and_albums() {
     let first_track_actions = item_actions(&list.sections[0].items[0]);
     assert_eq!(first_track_actions[0].id, "play-track");
     let play_payload = match &first_track_actions[0].kind {
-        ActionKind::Callback { payload } => payload,
+        ActionKind::Callback { payload } => payload.clone(),
         other => panic!("unexpected artist track action: {other:?}"),
     };
-    assert_eq!(play_payload["context_uri"], "spotify:artist:artist-1");
-    assert_eq!(play_payload["position"], 0);
+    assert_eq!(play_payload["uri"], "spotify:track:track-3");
+    assert!(play_payload.get("context_uri").is_none());
+    assert!(play_payload.get("offset").is_none());
     let first_album_actions = item_actions(&list.sections[1].items[0]);
     assert_eq!(first_album_actions[0].id, "open-album");
     assert_eq!(first_album_actions[1].id, "play-album");
@@ -2356,6 +2474,54 @@ fn artist_view_loads_top_tracks_and_albums() {
             ),
         ]
     );
+
+    harness.fake.http_requests.clear();
+    no_active_device_error_queues(&mut harness.fake);
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![soloist_device(false), phone_device(false)]),
+    );
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/play?device_id=soloist-id", 204);
+    let played = harness.action(
+        "library",
+        "artist-artist-1",
+        "artist-artist-1-track-0",
+        "play-track",
+        play_payload,
+    );
+    assert_eq!(played.nav, NavDirective::Noop);
+    let toast = played.toast.as_ref().expect("artist top track play toast");
+    assert_eq!(toast.title, "Playing");
+    assert_eq!(
+        toast.message.as_deref(),
+        Some("Playing on Spotifast (Soloist)")
+    );
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("PUT".to_string(), spotify_url("/v1/me/player/play")),
+            ("GET".to_string(), spotify_url("/v1/me/player/devices")),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/play?device_id=soloist-id")
+            ),
+        ]
+    );
+    for index in [0, 2] {
+        let body = json_body(&harness.fake.http_requests[index]);
+        assert_eq!(body, json!({ "uris": ["spotify:track:track-3"] }));
+        assert!(
+            body.get("context_uri").is_none(),
+            "artist top tracks must not send an artist context_uri"
+        );
+        assert!(
+            body.get("offset").is_none(),
+            "artist top tracks must not send an offset"
+        );
+    }
 }
 
 #[test]
