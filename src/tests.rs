@@ -140,6 +140,7 @@ struct FakeHost {
     refreshed_token: String,
     fail_oauth_authorize: bool,
     fail_oauth_delete: bool,
+    oauth_token_error: Option<String>,
     oauth_authorize_calls: Vec<OAuthAuthorizeParams>,
     oauth_token_calls: Vec<OAuthTokenParams>,
     oauth_deleted: Vec<String>,
@@ -163,6 +164,7 @@ impl Default for FakeHost {
             refreshed_token: "refreshed-token".to_string(),
             fail_oauth_authorize: false,
             fail_oauth_delete: false,
+            oauth_token_error: None,
             oauth_authorize_calls: Vec::new(),
             oauth_token_calls: Vec::new(),
             oauth_deleted: Vec::new(),
@@ -315,6 +317,9 @@ impl FakeHost {
             methods::HOST_OAUTH_TOKEN => {
                 let params: OAuthTokenParams = parse_host_params(request)?;
                 self.oauth_token_calls.push(params.clone());
+                if let Some(message) = self.oauth_token_error.clone() {
+                    return Err(RpcError::new(ERR_HOST_SERVICE, message));
+                }
                 if params.force_refresh && self.token.is_some() {
                     self.token = Some(self.refreshed_token.clone());
                 }
@@ -824,6 +829,15 @@ fn track_3() -> Value {
     })
 }
 
+fn other_artist_track() -> Value {
+    let mut track = track_1();
+    track["id"] = json!("track-other");
+    track["name"] = json!("Not Daft Punk");
+    track["uri"] = json!("spotify:track:track-other");
+    track["artists"] = json!([{ "name": "Other Artist" }]);
+    track
+}
+
 fn album_1() -> Value {
     json!({
         "id": "album-1",
@@ -1107,6 +1121,15 @@ fn setup_form_exposes_quick_actions_and_keeps_disconnect_confirmed() {
     let config = PluginConfig::default();
 
     let form = views::build_setup_form(&config, false, None);
+    let hint = form.fields[0]
+        .description
+        .as_deref()
+        .expect("setup field hint");
+    assert!(
+        hint.starts_with("New to Spotify setup? Select the Setup Guide button below"),
+        "setup hint should be the first text at the top of the form: {hint}"
+    );
+    assert!(hint.contains("step-by-step instructions"));
     let actions = form.actions.as_ref().expect("setup quick actions");
     let flattened = panel_actions(actions);
     let ids: Vec<&str> = flattened.iter().map(|action| action.id.as_str()).collect();
@@ -2197,7 +2220,7 @@ fn pushed_view_unauthorized_pops_to_root_before_reconnect_form() {
             "uri": "spotify:playlist:playlist-1",
             "image_url": "https://i.scdn.co/image/playlist-1.jpg"
         }),
-        "/v1/playlists/playlist-1/tracks?limit=50&offset=0",
+        "/v1/playlists/playlist-1/items?limit=50&offset=0",
     );
     assert_push_unauthorized_pops_to_root(
         "open-artist",
@@ -2341,12 +2364,14 @@ fn no_view_commands_use_bodyless_mutations_and_invalidate_liked_cache() {
     harness
         .fake
         .respond_json_path("GET", "/v1/me/player", playback_value(true));
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/library/contains?uris=spotify%3Atrack%3Atrack-1",
+        json!([false]),
+    );
     harness
         .fake
-        .respond_json_path("GET", "/v1/me/tracks/contains?ids=track-1", json!([false]));
-    harness
-        .fake
-        .respond_status_path("PUT", "/v1/me/tracks?ids=track-1", 204);
+        .respond_status_path("PUT", "/v1/me/library?uris=spotify%3Atrack%3Atrack-1", 204);
     harness.fake.http_requests.clear();
     harness.fake.cache_deletes.clear();
     let liked = harness.no_view("like-current");
@@ -2360,7 +2385,10 @@ fn no_view_commands_use_bodyless_mutations_and_invalidate_liked_cache() {
         .iter()
         .find(|request| request.method == "PUT")
         .expect("save PUT");
-    assert_eq!(save_request.url, spotify_url("/v1/me/tracks?ids=track-1"));
+    assert_eq!(
+        save_request.url,
+        spotify_url("/v1/me/library?uris=spotify%3Atrack%3Atrack-1")
+    );
     assert!(save_request.body.is_none());
     assert!(
         harness
@@ -2370,12 +2398,16 @@ fn no_view_commands_use_bodyless_mutations_and_invalidate_liked_cache() {
             .any(|key| key == CACHE_LIKED)
     );
 
-    harness
-        .fake
-        .respond_json_path("GET", "/v1/me/tracks/contains?ids=track-1", json!([true]));
-    harness
-        .fake
-        .respond_status_path("DELETE", "/v1/me/tracks?ids=track-1", 204);
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/library/contains?uris=spotify%3Atrack%3Atrack-1",
+        json!([true]),
+    );
+    harness.fake.respond_status_path(
+        "DELETE",
+        "/v1/me/library?uris=spotify%3Atrack%3Atrack-1",
+        204,
+    );
     harness.fake.http_requests.clear();
     harness.fake.cache_deletes.clear();
     let unliked = harness.no_view("like-current");
@@ -2387,7 +2419,10 @@ fn no_view_commands_use_bodyless_mutations_and_invalidate_liked_cache() {
         .iter()
         .find(|request| request.method == "DELETE")
         .expect("unsave DELETE");
-    assert_eq!(delete_request.url, spotify_url("/v1/me/tracks?ids=track-1"));
+    assert_eq!(
+        delete_request.url,
+        spotify_url("/v1/me/library?uris=spotify%3Atrack%3Atrack-1")
+    );
     assert!(delete_request.body.is_none());
     assert!(
         harness
@@ -2926,21 +2961,29 @@ fn playlist_tracklist_paginates_after_fifty_tracks() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
     fake.seed_home(false);
-    let first_page: Vec<Value> = (0..50).map(|_| json!({ "track": track_1() })).collect();
+    let first_page: Vec<Value> = (0..50)
+        .map(|index| {
+            if index % 2 == 0 {
+                json!({ "item": track_1() })
+            } else {
+                json!({ "track": track_1() })
+            }
+        })
+        .collect();
     fake.respond_json_path(
         "GET",
-        "/v1/playlists/playlist-1/tracks?limit=50&offset=0",
+        "/v1/playlists/playlist-1/items?limit=50&offset=0",
         json!({
             "items": first_page,
-            "next": "https://api.spotify.com/v1/playlists/playlist-1/tracks?offset=50&limit=50",
+            "next": "https://api.spotify.com/v1/playlists/playlist-1/items?offset=50&limit=50",
             "total": 52
         }),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/playlists/playlist-1/tracks?limit=50&offset=50",
+        "/v1/playlists/playlist-1/items?limit=50&offset=50",
         json!({
-            "items": [{ "track": track_2() }, { "track": track_3() }],
+            "items": [{ "item": track_2() }, { "track": track_3() }],
             "next": null,
             "total": 52
         }),
@@ -2998,7 +3041,7 @@ fn playlist_tracklist_paginates_after_fifty_tracks() {
         request_pairs(&harness.fake),
         vec![(
             "GET".to_string(),
-            spotify_url("/v1/playlists/playlist-1/tracks?limit=50&offset=50")
+            spotify_url("/v1/playlists/playlist-1/items?limit=50&offset=50")
         )]
     );
 }
@@ -3017,7 +3060,11 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
             "total": 3
         }),
     );
-    fake.respond_status_path("DELETE", "/v1/me/tracks?ids=track-1", 204);
+    fake.respond_status_path(
+        "DELETE",
+        "/v1/me/library?uris=spotify%3Atrack%3Atrack-1",
+        204,
+    );
     let mut harness = initialized(fake);
     let home = harness.open("library", "", json!({}));
     assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
@@ -3053,7 +3100,7 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
         request_pairs(&harness.fake),
         vec![(
             "DELETE".to_string(),
-            spotify_url("/v1/me/tracks?ids=track-1")
+            spotify_url("/v1/me/library?uris=spotify%3Atrack%3Atrack-1")
         )]
     );
     assert!(harness.fake.http_requests[0].body.is_none());
@@ -3088,6 +3135,290 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
             spotify_url("/v1/me/tracks?limit=25&offset=1")
         )]
     );
+}
+
+#[test]
+fn playlist_items_forbidden_explains_developer_mode_restriction() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_error_path(
+        "GET",
+        "/v1/playlists/playlist-1/items?limit=50&offset=0",
+        403,
+        "FORBIDDEN",
+        "Forbidden",
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.notifications.clear();
+    harness.fake.http_requests.clear();
+
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-playlist-0",
+        "open-playlist",
+        json!({
+            "id": "playlist-1",
+            "title": "Focus Flow",
+            "uri": "spotify:playlist:playlist-1",
+            "image_url": "https://i.scdn.co/image/playlist-1.jpg"
+        }),
+    );
+    assert_eq!(pushed.nav, NavDirective::Replace);
+    let list = expect_list(&pushed);
+    assert_eq!(list.id, "playlist-playlist-1");
+    let empty = list.empty_state.as_ref().expect("playlist error state");
+    let description = empty
+        .description
+        .as_deref()
+        .expect("friendly error message");
+    assert!(description.contains("Developer Mode"));
+    assert!(description.contains("other users"));
+    assert!(description.contains("playlist you own"));
+    let toast = pushed.toast.as_ref().expect("playlist error toast");
+    assert_eq!(toast.title, "Spotify request failed");
+    assert_eq!(toast.message.as_deref(), Some(description));
+    assert_eq!(toast.style, ToastStyle::Error);
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url("/v1/playlists/playlist-1/items?limit=50&offset=0")
+        )]
+    );
+}
+
+fn assert_artist_top_tracks_search_fallback(top_status: u16, reason: &str) {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path("GET", "/v1/artists/artist-1", artist_1());
+    fake.respond_error_path(
+        "GET",
+        "/v1/artists/artist-1/top-tracks?market=US",
+        top_status,
+        reason,
+        "Top tracks are unavailable in Developer Mode",
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/search?q=artist%3A%22Daft%20Punk%22&type=track&limit=10",
+        json!({
+            "tracks": {
+                "items": [other_artist_track(), track_3(), track_1()]
+            }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/artists/artist-1/albums?include_groups=album,single&limit=20",
+        json!({ "items": [album_2()], "next": null, "total": 1 }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.notifications.clear();
+    harness.fake.http_requests.clear();
+
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-artist-0",
+        "open-artist",
+        json!({
+            "id": "artist-1",
+            "title": "Daft Punk",
+            "uri": "spotify:artist:artist-1",
+            "image_url": "https://i.scdn.co/image/artist-1.jpg"
+        }),
+    );
+    assert_eq!(pushed.nav, NavDirective::Replace);
+    let list = expect_list(&pushed);
+    assert_eq!(list.id, "artist-artist-1");
+    assert_eq!(section_titles(list), vec!["Top Tracks", "Albums"]);
+    assert_eq!(list.sections[0].items.len(), 1);
+    assert_eq!(list.sections[0].items[0].title, "Instant Crush");
+    assert_eq!(list.sections[1].items.len(), 1);
+    assert_eq!(list.sections[1].items[0].title, "Random Access Memories");
+    let top_actions = item_actions(&list.sections[0].items[0]);
+    let play_payload = match &top_actions[0].kind {
+        ActionKind::Callback { payload } => payload,
+        other => panic!("unexpected fallback top track action: {other:?}"),
+    };
+    assert_eq!(play_payload["uri"], "spotify:track:track-3");
+    assert!(play_payload.get("context_uri").is_none());
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/artists/artist-1")),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/artists/artist-1/top-tracks?market=US")
+            ),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/search?q=artist%3A%22Daft%20Punk%22&type=track&limit=10")
+            ),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/artists/artist-1/albums?include_groups=album,single&limit=20")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn artist_view_falls_back_to_search_for_top_tracks_403_and_404() {
+    assert_artist_top_tracks_search_fallback(403, "FORBIDDEN");
+    assert_artist_top_tracks_search_fallback(404, "NOT_FOUND");
+}
+
+#[test]
+fn artist_top_tracks_unauthorized_does_not_fall_back_to_search() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path("GET", "/v1/artists/artist-1", artist_1());
+    let top_tracks_url = spotify_url("/v1/artists/artist-1/top-tracks?market=US");
+    let expired =
+        json!({ "error": { "status": 401, "message": "The access token expired" } }).to_string();
+    fake.set_http(
+        "GET",
+        &top_tracks_url,
+        401,
+        BTreeMap::new(),
+        expired.clone(),
+    );
+    fake.push_http("GET", &top_tracks_url, 401, BTreeMap::new(), expired);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.notifications.clear();
+    harness.fake.http_requests.clear();
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-artist-0",
+        "open-artist",
+        json!({
+            "id": "artist-1",
+            "title": "Daft Punk",
+            "uri": "spotify:artist:artist-1",
+            "image_url": "https://i.scdn.co/image/artist-1.jpg"
+        }),
+    );
+    let form = expect_form(&frame);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    let toast = frame.toast.as_ref().expect("reconnect toast");
+    assert_eq!(toast.title, "Spotify session expired");
+    assert_eq!(toast.style, ToastStyle::Error);
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/artists/artist-1")),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/artists/artist-1/top-tracks?market=US")
+            ),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/artists/artist-1/top-tracks?market=US")
+            ),
+        ]
+    );
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| !request.url.contains("/v1/search"))
+    );
+}
+
+#[test]
+fn launch_refresh_failure_clears_token_and_shows_expired_toast_on_setup_form() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.oauth_token_error = Some("OAuth refresh failed: invalid_grant (HTTP 400)".to_string());
+    let mut harness = initialized(fake);
+
+    let frame = harness.open("library", "", json!({}));
+    let form = expect_form(&frame);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    assert_eq!(form.submit_label, "Connect Spotify");
+    match &form.fields[0].kind {
+        FormFieldKind::Text { value, .. } => assert_eq!(value, "client-123"),
+        other => panic!("unexpected client field: {other:?}"),
+    }
+    let toast = frame.toast.as_ref().expect("expired-session toast");
+    assert_eq!(
+        toast.title,
+        "Spotify session expired - press Enter to reconnect"
+    );
+    assert_eq!(toast.style, ToastStyle::Error);
+    assert!(harness.fake.token.is_none());
+    assert_eq!(harness.fake.oauth_deleted, vec!["spotify"]);
+    assert!(harness.fake.http_requests.is_empty());
+
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!plugin.connected);
+    assert_eq!(plugin.root_view_id(), VIEW_ACCOUNT);
+    assert_eq!(plugin.nav_stack.len(), 1);
+}
+
+#[test]
+fn mid_session_refresh_failure_clears_token_and_routes_action_to_prefilled_form() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(true);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.notifications.clear();
+    harness.fake.http_requests.clear();
+    harness.fake.oauth_deleted.clear();
+    harness.fake.oauth_token_error =
+        Some("OAuth refresh failed: invalid_grant (HTTP 401)".to_string());
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-track-0",
+        "play-track",
+        json!({
+            "id": "track-1",
+            "uri": "spotify:track:track-1",
+            "title": "Midnight City"
+        }),
+    );
+    let form = expect_form(&frame);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    assert_eq!(form.submit_label, "Connect Spotify");
+    match &form.fields[0].kind {
+        FormFieldKind::Text { value, .. } => assert_eq!(value, "client-123"),
+        other => panic!("unexpected client field: {other:?}"),
+    }
+    let toast = frame.toast.as_ref().expect("expired-session toast");
+    assert_eq!(toast.title, "Spotify session expired");
+    assert_eq!(
+        toast.message.as_deref(),
+        Some("Spotify session expired. Reconnect your account.")
+    );
+    assert_eq!(toast.style, ToastStyle::Error);
+    assert!(harness.fake.token.is_none());
+    assert_eq!(harness.fake.oauth_deleted, vec!["spotify"]);
+    assert!(harness.fake.http_requests.is_empty());
+
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!plugin.connected);
+    assert_eq!(plugin.root_view_id(), VIEW_ACCOUNT);
+    assert_eq!(plugin.nav_stack.len(), 1);
 }
 
 #[test]

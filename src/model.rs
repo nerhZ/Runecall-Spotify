@@ -435,6 +435,7 @@ pub(crate) struct RawPlaylist {
     uri: Option<String>,
     owner: RawOwner,
     images: Vec<RawImage>,
+    items: RawPlaylistTracks,
     tracks: RawPlaylistTracks,
     external_urls: RawExternalUrls,
 }
@@ -500,6 +501,7 @@ pub(crate) struct RawSavedTrack {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawPlaylistTrack {
+    item: Option<RawTrack>,
     track: Option<RawTrack>,
 }
 
@@ -660,7 +662,7 @@ fn parse_playlist(raw: &RawPlaylist) -> Playlist {
         uri,
         owner: non_empty(raw.owner.display_name.as_deref()).unwrap_or_default(),
         image_url: best_image(&raw.images),
-        track_count: raw.tracks.total.unwrap_or(0),
+        track_count: raw.items.total.or(raw.tracks.total).unwrap_or(0),
         external_url,
     }
 }
@@ -793,7 +795,24 @@ pub(crate) fn parse_album_detail(raw: RawAlbum) -> AlbumDetail {
     let album = parse_album(&raw);
     let tracks = raw
         .tracks
-        .map(|page| page.items.iter().map(parse_track).collect())
+        .map(|page| {
+            page.items
+                .iter()
+                .map(|raw_track| {
+                    let mut track = parse_track(raw_track);
+                    if track.album_id.is_none() && !album.id.is_empty() {
+                        track.album_id = Some(album.id.clone());
+                    }
+                    if track.album_name.is_none() && !album.name.is_empty() {
+                        track.album_name = Some(album.name.clone());
+                    }
+                    if track.image_url.is_none() {
+                        track.image_url = album.image_url.clone();
+                    }
+                    track
+                })
+                .collect()
+        })
         .unwrap_or_default();
     AlbumDetail {
         album,
@@ -831,7 +850,7 @@ pub(crate) fn parse_playlist_tracks(
     requested_offset: usize,
 ) -> Page<Track> {
     to_page(raw, requested_offset, |entry| {
-        entry.and_then(|item| item.track.as_ref().map(parse_track))
+        entry.and_then(|item| item.item.or(item.track).as_ref().map(parse_track))
     })
 }
 
@@ -1102,17 +1121,19 @@ mod tests {
 
         let playlist_tracks: RawPaging<Option<RawPlaylistTrack>> = serde_json::from_value(json!({
             "items": [
-                { "added_at": "2026-01-01T00:00:00Z", "track": { "id": "t1", "name": "First" } },
-                null,
-                { "added_at": "2026-01-02T00:00:00Z", "track": null }
+                { "added_at": "2026-01-01T00:00:00Z", "item": { "id": "t-new", "name": "New Shape" } },
+                { "added_at": "2026-01-02T00:00:00Z", "track": { "id": "t-old", "name": "Old Shape" } },
+                { "added_at": "2026-01-03T00:00:00Z", "item": null, "track": null },
+                null
             ],
-            "next": "https://api.spotify.com/v1/playlists/p/tracks?offset=3&limit=3"
+            "next": "https://api.spotify.com/v1/playlists/p/items?offset=4&limit=4"
         }))
         .unwrap();
         let page = parse_playlist_tracks(playlist_tracks, 0);
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].name, "First");
-        assert_eq!(page.next_offset, Some(3));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].name, "New Shape");
+        assert_eq!(page.items[1].name, "Old Shape");
+        assert_eq!(page.next_offset, Some(4));
 
         let artist: RawArtist = serde_json::from_value(json!({
             "id": "artist-1",
@@ -1136,5 +1157,92 @@ mod tests {
         let top_tracks = parse_artist_top_tracks(top_tracks);
         assert_eq!(top_tracks.len(), 2);
         assert_eq!(top_tracks[1].name, "Top Two");
+    }
+
+    #[test]
+    fn album_detail_tracks_inherit_parent_metadata_only_when_missing() {
+        let album: RawAlbum = serde_json::from_value(json!({
+            "id": "album-1",
+            "name": "Parent Album",
+            "album_type": "album",
+            "images": [raw_image("https://i.scdn.co/parent.jpg", 640, 640)],
+            "tracks": {
+                "items": [
+                    { "id": "t1", "name": "Inherited", "duration_ms": 1000 },
+                    {
+                        "id": "t2",
+                        "name": "Track Specific",
+                        "duration_ms": 2000,
+                        "album": {
+                            "id": "other",
+                            "name": "Other Album",
+                            "images": [raw_image("https://i.scdn.co/other.jpg", 300, 300)]
+                        }
+                    },
+                    {
+                        "id": "t3",
+                        "name": "Partial",
+                        "duration_ms": 3000,
+                        "album": { "name": "Track Name", "images": [] }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let detail = parse_album_detail(album);
+        assert_eq!(detail.tracks.len(), 3);
+
+        let inherited = &detail.tracks[0];
+        assert_eq!(inherited.album_id.as_deref(), Some("album-1"));
+        assert_eq!(inherited.album_name.as_deref(), Some("Parent Album"));
+        assert_eq!(
+            inherited.image_url.as_deref(),
+            Some("https://i.scdn.co/parent.jpg")
+        );
+
+        let specific = &detail.tracks[1];
+        assert_eq!(specific.album_id.as_deref(), Some("other"));
+        assert_eq!(specific.album_name.as_deref(), Some("Other Album"));
+        assert_eq!(
+            specific.image_url.as_deref(),
+            Some("https://i.scdn.co/other.jpg")
+        );
+
+        let partial = &detail.tracks[2];
+        assert_eq!(partial.album_id.as_deref(), Some("album-1"));
+        assert_eq!(partial.album_name.as_deref(), Some("Track Name"));
+        assert_eq!(
+            partial.image_url.as_deref(),
+            Some("https://i.scdn.co/parent.jpg")
+        );
+    }
+
+    #[test]
+    fn playlist_track_count_prefers_items_total_and_falls_back_to_tracks_total() {
+        let raw: RawPaging<Option<RawPlaylist>> = serde_json::from_value(json!({
+            "items": [
+                {
+                    "id": "p1",
+                    "name": "Items Total",
+                    "items": { "total": 7 },
+                    "tracks": { "total": 5 }
+                },
+                {
+                    "id": "p2",
+                    "name": "Tracks Total",
+                    "tracks": { "total": 5 }
+                },
+                {
+                    "id": "p3",
+                    "name": "No Total"
+                }
+            ]
+        }))
+        .unwrap();
+        let page = parse_playlists(raw, 0);
+        assert_eq!(page.items[0].track_count, 7);
+        assert_eq!(page.items[1].track_count, 5);
+        assert_eq!(page.items[2].track_count, 0);
     }
 }

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use runecall_plugin_sdk::HostClient;
 use runecall_plugin_sdk::proto::rpc::{HttpFetchParams, HttpFetchResult};
+use runecall_plugin_sdk::{HostClient, SdkError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -48,6 +48,59 @@ pub const CACHE_KEYS: [&str; 5] = [
 ];
 pub const NO_DEVICE_MESSAGE: &str =
     "No active Spotify Connect device - open Spotifast / Soloist or Spotify";
+pub const SESSION_EXPIRED_MESSAGE: &str = "Spotify session expired. Reconnect your account.";
+pub const PLAYLIST_ITEMS_FORBIDDEN_MESSAGE: &str = "Spotify Developer Mode may restrict reading items from playlists owned by other users. Choose a playlist you own or use a Spotify app with extended access.";
+
+fn error_indicates_failed_refresh(error: &SdkError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    ["invalid_grant", "http 400", "http 401", "refresh"]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+fn playlist_items_path(playlist_id: &str, offset: usize, limit: usize) -> String {
+    format!(
+        "/v1/playlists/{}/items?limit={limit}&offset={offset}",
+        percent_encode(playlist_id)
+    )
+}
+
+fn friendly_playlist_items_error(error: ApiError) -> ApiError {
+    if error.kind == ApiErrorKind::ClientError(403) {
+        ApiError::new(
+            ApiErrorKind::ClientError(403),
+            PLAYLIST_ITEMS_FORBIDDEN_MESSAGE,
+        )
+    } else {
+        error
+    }
+}
+
+fn library_uri(track_id: &str) -> String {
+    format!("spotify:track:{track_id}")
+}
+
+fn library_contains_path(track_id: &str) -> String {
+    format!(
+        "/v1/me/library/contains?uris={}",
+        percent_encode(&library_uri(track_id))
+    )
+}
+
+fn library_tracks_path(track_id: &str) -> String {
+    format!(
+        "/v1/me/library?uris={}",
+        percent_encode(&library_uri(track_id))
+    )
+}
+
+fn artist_track_search_path(artist_name: &str) -> String {
+    let query = format!("artist:\"{}\"", artist_name.trim());
+    format!(
+        "/v1/search?q={}&type=track&limit=10",
+        percent_encode(&query)
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseClass {
@@ -252,6 +305,11 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
                 Err(ApiError::unauthorized(
                     "Spotify is not connected. Open Spotify Account to connect.",
                 ))
+            }
+            Err(error) if error_indicates_failed_refresh(&error) => {
+                let _ = self.host.oauth_delete("spotify");
+                self.token = None;
+                Err(ApiError::unauthorized(SESSION_EXPIRED_MESSAGE))
             }
             Err(error) if force_refresh => {
                 self.token = None;
@@ -460,12 +518,12 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
         offset: usize,
         limit: usize,
     ) -> Result<Page<Track>, ApiError> {
-        let path = format!(
-            "/v1/playlists/{}/tracks?limit={limit}&offset={offset}",
-            percent_encode(playlist_id)
-        );
-        let raw: RawPaging<Option<RawPlaylistTrack>> =
-            Self::require_json(self.get_json(&path)?, "playlist tracks")?;
+        let path = playlist_items_path(playlist_id, offset, limit);
+        let raw: RawPaging<Option<RawPlaylistTrack>> = Self::require_json(
+            self.get_json(&path)
+                .map_err(friendly_playlist_items_error)?,
+            "playlist items",
+        )?;
         Ok(parse_playlist_tracks(raw, offset))
     }
 
@@ -487,6 +545,12 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
         Ok(parse_artist_top_tracks(raw))
     }
 
+    pub fn search_artist_tracks(&mut self, artist_name: &str) -> Result<Vec<Track>, ApiError> {
+        let path = artist_track_search_path(artist_name);
+        let raw: RawSearch = Self::require_json(self.get_json(&path)?, "artist track search")?;
+        Ok(parse_search(raw).tracks)
+    }
+
     pub fn artist_albums(&mut self, artist_id: &str) -> Result<Vec<Album>, ApiError> {
         let path = format!(
             "/v1/artists/{}/albums?include_groups=album,single&limit=20",
@@ -498,13 +562,13 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
     }
 
     pub fn track_is_saved(&mut self, track_id: &str) -> Result<bool, ApiError> {
-        let path = format!("/v1/me/tracks/contains?ids={}", percent_encode(track_id));
+        let path = library_contains_path(track_id);
         let saved: Vec<bool> = Self::require_json(self.get_json(&path)?, "liked status")?;
         Ok(saved.first().copied().unwrap_or(false))
     }
 
     pub fn set_track_saved(&mut self, track_id: &str, saved: bool) -> Result<(), ApiError> {
-        let path = format!("/v1/me/tracks?ids={}", percent_encode(track_id));
+        let path = library_tracks_path(track_id);
         let method = if saved { "PUT" } else { "DELETE" };
         self.send(method, &path, None).map(|_| ())
     }
@@ -753,5 +817,62 @@ mod tests {
         );
         assert!(!rate_limited.is_recoverable_playback_error());
         assert!(!rate_limited.is_server_error());
+    }
+
+    #[test]
+    fn builds_february_2026_playlist_and_library_paths() {
+        assert_eq!(
+            playlist_items_path("playlist-1", 50, 50),
+            "/v1/playlists/playlist-1/items?limit=50&offset=50"
+        );
+        assert_eq!(
+            library_contains_path("track-1"),
+            "/v1/me/library/contains?uris=spotify%3Atrack%3Atrack-1"
+        );
+        assert_eq!(
+            library_tracks_path("track-1"),
+            "/v1/me/library?uris=spotify%3Atrack%3Atrack-1"
+        );
+        assert_eq!(
+            artist_track_search_path("Daft Punk"),
+            "/v1/search?q=artist%3A%22Daft%20Punk%22&type=track&limit=10"
+        );
+    }
+
+    #[test]
+    fn playlist_items_forbidden_maps_to_developer_mode_message() {
+        let forbidden = ApiError::new(ApiErrorKind::ClientError(403), "Forbidden");
+        let friendly = friendly_playlist_items_error(forbidden);
+        assert_eq!(friendly.kind, ApiErrorKind::ClientError(403));
+        assert_eq!(friendly.message, PLAYLIST_ITEMS_FORBIDDEN_MESSAGE);
+        assert!(friendly.message.contains("Developer Mode"));
+        assert!(friendly.message.contains("other users"));
+
+        let rate_limited = ApiError::new(
+            ApiErrorKind::RateLimited {
+                retry_after_secs: Some(3),
+            },
+            "Slow down",
+        );
+        let unchanged = friendly_playlist_items_error(rate_limited.clone());
+        assert_eq!(unchanged, rate_limited);
+    }
+
+    #[test]
+    fn detects_failed_oauth_refresh_errors_case_insensitively() {
+        use runecall_plugin_sdk::proto::rpc::{ERR_HOST_SERVICE, RpcError};
+
+        for message in [
+            "OAuth refresh failed: invalid_grant",
+            "Token endpoint returned HTTP 400",
+            "Refresh request failed with http 401",
+            "Could not refresh Spotify token",
+        ] {
+            let error = SdkError::Rpc(RpcError::new(ERR_HOST_SERVICE, message));
+            assert!(error_indicates_failed_refresh(&error), "{message}");
+        }
+
+        let network = SdkError::Rpc(RpcError::new(ERR_HOST_SERVICE, "network unreachable"));
+        assert!(!error_indicates_failed_refresh(&network));
     }
 }

@@ -6,7 +6,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 
 ## Features
 
-- **Account setup guide**: the setup form includes inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
+- **Account setup guide**: the setup form opens with a short hint pointing to the inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
 - **Spotify (`sp`) library hub** with filter tabs:
   - **Search**: home view with Now Playing (including the active device), Recently Played, and Top Tracks, then debounced server-side search across tracks, albums, artists, and playlists.
   - **Saved Albums** and **Playlists**: 5-column square cover grids with pagination.
@@ -17,13 +17,14 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
   - Transfers that start with `play: true` fall back to `play: false` when Spotify returns a `5xx` error or `403 Restriction violated`.
   - Shows a clear toast when no Connect device is online.
   - Never requires the official Spotify desktop app. Every playable item offers both **Open in Web Player** and **Open Spotify URI**.
+- **February 2026 Web API support**: playlist reading uses `GET /v1/playlists/{id}/items` and accepts both `item` and `track` payloads, saved-track checks and mutations use the unified `/v1/me/library` endpoints, and Artist views fall back to a filtered track search when `/v1/artists/{id}/top-tracks` is unavailable in Developer Mode. Playlist item `403` errors explain Spotify Developer Mode restrictions for playlists owned by other users.
 - **Now Playing**: album art, text progress bar, elapsed and total time, artist, album, device, volume, shuffle, repeat, context, explicit badge, and full playback actions. When Spotify returns `204 No Content`, the idle view lists online Connect devices and highlights Spotifast / Soloist.
 - **Connect Devices view**: device name, type, volume, active and preferred pills, Spotifast / Soloist tag, transfer playback on Enter, set preferred device with `Ctrl+Enter`, refresh, and copy device ID.
 - **Drill-down navigation**: album tracklists, playlist tracklists with pagination beyond 50 tracks, artist top tracks and albums, album details, and track details using `NavDirective::Push` and `event.nav_popped`.
 - **Playback actions** with shortcuts: Add to Queue (`Ctrl+Q`), Like / Unlike (`Ctrl+L`), Copy Link (`Ctrl+Shift+C`), Switch Device (`Ctrl+Shift+D`), and Toggle Detail (`Ctrl+D`).
 - **No-view commands** for play/pause, next track, previous track, and like/unlike current track.
 - **Root search index**: saved playlists and albums are indexed as Connect-backed `library` callbacks, rebuilt by `sync-library` and refreshed best-effort when browsing saved collections.
-- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, and 60 second host caching for saved collections, recent tracks, and top tracks.
+- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to the prefilled Connect form, and 60 second host caching for saved collections, recent tracks, and top tracks.
 
 ## Spotify app setup
 

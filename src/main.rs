@@ -59,6 +59,13 @@ struct RootContext {
     kind: RootKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionState {
+    Connected,
+    NotConnected,
+    RefreshFailed,
+}
+
 #[derive(Clone, Debug)]
 enum ViewContext {
     Root(RootContext),
@@ -252,6 +259,28 @@ fn emit_replace_logged(host: &mut HostClient<'_>, frame: &RenderFrame, label: &s
     }
 }
 
+fn filter_artist_search_tracks(tracks: Vec<Track>, artist_name: &str) -> Vec<Track> {
+    let needle = artist_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return tracks;
+    }
+    let matching: Vec<Track> = tracks
+        .iter()
+        .filter(|track| {
+            track
+                .artists
+                .iter()
+                .any(|artist| artist.trim().to_lowercase() == needle)
+        })
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        tracks
+    } else {
+        matching
+    }
+}
+
 fn fetch_artist_bundle(
     host: &mut HostClient<'_>,
     market: Option<&str>,
@@ -262,6 +291,28 @@ fn fetch_artist_bundle(
     let top_tracks = match spotify.artist_top_tracks(artist_id) {
         Ok(tracks) => tracks,
         Err(error) if error.is_unauthorized() => return Err(error),
+        Err(error)
+            if matches!(
+                &error.kind,
+                ApiErrorKind::ClientError(403) | ApiErrorKind::NotFound { .. }
+            ) =>
+        {
+            eprintln!(
+                "{PROGRAM_NAME}: artist top tracks unavailable ({error}); falling back to track search"
+            );
+            match spotify.search_artist_tracks(&artist.name) {
+                Ok(tracks) => filter_artist_search_tracks(tracks, &artist.name),
+                Err(fallback_error) if fallback_error.is_unauthorized() => {
+                    return Err(fallback_error);
+                }
+                Err(fallback_error) => {
+                    eprintln!(
+                        "{PROGRAM_NAME}: artist track search fallback failed: {fallback_error}"
+                    );
+                    Vec::new()
+                }
+            }
+        }
         Err(error) => {
             eprintln!("{PROGRAM_NAME}: failed to load artist top tracks: {error}");
             Vec::new()
@@ -323,22 +374,45 @@ impl SpotifyPlugin {
         normalize_config(config)
     }
 
-    fn has_token(&mut self, host: &mut HostClient<'_>) -> bool {
+    fn has_token(&mut self, host: &mut HostClient<'_>) -> ConnectionState {
         match host.oauth_token("spotify", false) {
-            Ok(Some(token)) => !token.access_token.trim().is_empty(),
-            Ok(None) => false,
+            Ok(Some(token)) if !token.access_token.trim().is_empty() => ConnectionState::Connected,
+            Ok(_) => ConnectionState::NotConnected,
             Err(error) => {
-                eprintln!("{PROGRAM_NAME}: could not read Spotify token: {error}");
-                false
+                eprintln!("{PROGRAM_NAME}: stored Spotify token could not be refreshed: {error}");
+                let _ = host.oauth_delete("spotify");
+                self.connected = false;
+                ConnectionState::RefreshFailed
             }
         }
     }
 
-    fn prepare_connected(&mut self, host: &mut HostClient<'_>) -> bool {
+    fn prepare_connected(&mut self, host: &mut HostClient<'_>) -> ConnectionState {
         self.config = self.resolve_config(host);
-        let token = self.has_token(host);
-        self.connected = token;
-        !self.config.client_id.is_empty() && token
+        let state = self.has_token(host);
+        if state == ConnectionState::RefreshFailed {
+            self.connected = false;
+            return state;
+        }
+        if state != ConnectionState::Connected || self.config.client_id.is_empty() {
+            self.connected = false;
+            return ConnectionState::NotConnected;
+        }
+        self.connected = true;
+        ConnectionState::Connected
+    }
+
+    fn show_connection_setup(&mut self, target: RootKind, state: ConnectionState) -> RenderFrame {
+        let frame = self.show_setup(target, None);
+        if state == ConnectionState::RefreshFailed {
+            frame.with_toast(Toast {
+                title: "Spotify session expired - press Enter to reconnect".to_string(),
+                message: None,
+                style: ToastStyle::Error,
+            })
+        } else {
+            frame
+        }
     }
 
     fn root_view_id(&self) -> String {
@@ -760,8 +834,9 @@ impl SpotifyPlugin {
         host: &mut HostClient<'_>,
         params: &CommandOpenParams,
     ) -> RenderFrame {
-        if !self.prepare_connected(host) {
-            return self.show_setup(RootKind::Library, None);
+        let state = self.prepare_connected(host);
+        if state != ConnectionState::Connected {
+            return self.show_connection_setup(RootKind::Library, state);
         }
         self.open_library_connected(host, params.query.trim(), &params.arguments)
     }
@@ -813,8 +888,9 @@ impl SpotifyPlugin {
     }
 
     fn open_now_playing(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
-        if !self.prepare_connected(host) {
-            return self.show_setup(RootKind::NowPlaying, None);
+        let state = self.prepare_connected(host);
+        if state != ConnectionState::Connected {
+            return self.show_connection_setup(RootKind::NowPlaying, state);
         }
         self.open_now_playing_connected(host)
     }
@@ -845,8 +921,9 @@ impl SpotifyPlugin {
     }
 
     fn open_devices(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
-        if !self.prepare_connected(host) {
-            return self.show_setup(RootKind::Devices, None);
+        let state = self.prepare_connected(host);
+        if state != ConnectionState::Connected {
+            return self.show_connection_setup(RootKind::Devices, state);
         }
         self.open_devices_connected(host)
     }
@@ -1991,9 +2068,10 @@ impl Plugin for SpotifyPlugin {
             "devices" => self.open_devices(host),
             "account" => {
                 self.config = self.resolve_config(host);
-                self.connected = self.has_token(host);
+                let state = self.has_token(host);
+                self.connected = state == ConnectionState::Connected;
                 self.setup_field_error = None;
-                self.show_setup(RootKind::Account, None)
+                self.show_connection_setup(RootKind::Account, state)
             }
             other => {
                 return Err(SdkError::Rpc(RpcError::new(
@@ -2243,12 +2321,21 @@ impl Plugin for SpotifyPlugin {
         params: CommandNoViewParams,
         host: &mut HostClient<'_>,
     ) -> Result<CommandOutcome, SdkError> {
-        if !self.prepare_connected(host) {
-            return Ok(CommandOutcome {
-                toast: Some(error_toast(
+        let state = self.prepare_connected(host);
+        if state != ConnectionState::Connected {
+            let toast = if state == ConnectionState::RefreshFailed {
+                error_toast(
+                    "Spotify session expired",
+                    "Reconnect in Spotify Account to continue.",
+                )
+            } else {
+                error_toast(
                     "Spotify is not connected",
                     "Open Spotify Account in Runecall to connect your account.",
-                )),
+                )
+            };
+            return Ok(CommandOutcome {
+                toast: Some(toast),
                 close_overlay: false,
             });
         }
@@ -2272,7 +2359,7 @@ impl Plugin for SpotifyPlugin {
         _params: CommandIndexSyncParams,
         host: &mut HostClient<'_>,
     ) -> Result<IndexSyncResult, SdkError> {
-        if !self.prepare_connected(host) {
+        if self.prepare_connected(host) != ConnectionState::Connected {
             eprintln!("{PROGRAM_NAME}: index sync skipped because Spotify is not connected");
             return Ok(IndexSyncResult { count: 0 });
         }

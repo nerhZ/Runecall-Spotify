@@ -20,6 +20,8 @@ pub const VIEW_ACCOUNT: &str = "account";
 pub const VIEW_SETUP_GUIDE: &str = "setup-guide";
 pub const SETUP_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 pub const SETUP_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+pub const SETUP_FORM_GUIDE_HINT: &str =
+    "New to Spotify setup? Select the Setup Guide button below for step-by-step instructions.";
 pub const MARKET_OPTIONS: [(&str, &str); 8] = [
     ("", "Auto"),
     ("US", "United States"),
@@ -799,10 +801,9 @@ pub fn build_setup_form(
         FormField {
             id: "client_id".to_string(),
             label: "Spotify Client ID".to_string(),
-            description: Some(
-                "Create an app in the Spotify Developer Dashboard and add http://127.0.0.1:43821/callback as a Redirect URI (optionally http://127.0.0.1:43822/callback and http://127.0.0.1:43823/callback). Paste the app's Client ID below."
-                    .to_string(),
-            ),
+            description: Some(format!(
+                "{SETUP_FORM_GUIDE_HINT}\n\nCreate an app in the Spotify Developer Dashboard and add http://127.0.0.1:43821/callback as a Redirect URI (optionally http://127.0.0.1:43822/callback and http://127.0.0.1:43823/callback). Paste the app's Client ID below."
+            )),
             required: true,
             error: client_id_error.map(str::to_string),
             kind: FormFieldKind::Text {
