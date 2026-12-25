@@ -135,6 +135,7 @@ pub struct AlbumDetail {
     pub genres: Vec<String>,
     pub copyrights: Vec<String>,
     pub tracks: Vec<Track>,
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -296,6 +297,7 @@ pub struct Playback {
     pub device: Option<Device>,
     pub item: Option<Track>,
     pub context_type: Option<String>,
+    pub context_uri: Option<String>,
 }
 
 impl Playback {
@@ -345,15 +347,27 @@ pub(crate) struct RawFollowers {
     total: Option<u64>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawArtist {
     id: Option<String>,
     name: Option<String>,
     uri: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     images: Vec<RawImage>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     genres: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     followers: RawFollowers,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_urls: RawExternalUrls,
 }
 
@@ -372,7 +386,11 @@ pub(crate) struct RawCopyright {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawPaging<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        bound(deserialize = "T: Deserialize<'de>")
+    )]
     items: Vec<T>,
     next: Option<String>,
     total: Option<usize>,
@@ -387,13 +405,16 @@ pub(crate) struct RawTrack {
     uri: Option<String>,
     duration_ms: Option<u64>,
     explicit: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     artists: Vec<RawArtist>,
     album: Option<RawAlbum>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     images: Vec<RawImage>,
     show: Option<RawShow>,
     #[serde(rename = "type")]
     kind: Option<String>,
     track_number: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_urls: RawExternalUrls,
 }
 
@@ -406,11 +427,16 @@ pub(crate) struct RawAlbum {
     album_type: Option<String>,
     total_tracks: Option<u32>,
     release_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     images: Vec<RawImage>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     artists: Vec<RawArtist>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_urls: RawExternalUrls,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     genres: Vec<String>,
     label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     copyrights: Vec<RawCopyright>,
     tracks: Option<RawPaging<RawTrack>>,
 }
@@ -433,16 +459,22 @@ pub(crate) struct RawPlaylist {
     id: Option<String>,
     name: Option<String>,
     uri: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     owner: RawOwner,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     images: Vec<RawImage>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     items: RawPlaylistTracks,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tracks: RawPlaylistTracks,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_urls: RawExternalUrls,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawDevices {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     devices: Vec<RawDevice>,
 }
 
@@ -463,6 +495,7 @@ pub(crate) struct RawDevice {
 pub(crate) struct RawContext {
     #[serde(rename = "type")]
     kind: Option<String>,
+    uri: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -514,12 +547,14 @@ pub(crate) struct RawPlayedItem {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawArtistTopTracks {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tracks: Vec<RawTrack>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawRecentlyPlayed {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     items: Vec<RawPlayedItem>,
 }
 
@@ -640,7 +675,7 @@ fn parse_album(raw: &RawAlbum) -> Album {
     }
 }
 
-fn parse_playlist(raw: &RawPlaylist) -> Playlist {
+pub(crate) fn parse_playlist(raw: &RawPlaylist) -> Playlist {
     let id = non_empty(raw.id.as_deref()).unwrap_or_default();
     let uri = non_empty(raw.uri.as_deref()).unwrap_or_else(|| {
         if id.is_empty() {
@@ -743,6 +778,10 @@ pub(crate) fn parse_devices(raw: RawDevices) -> Vec<Device> {
 }
 
 pub(crate) fn parse_playback(raw: RawPlayback) -> Playback {
+    let (context_type, context_uri) = match raw.context {
+        Some(context) => (context.kind, non_empty(context.uri.as_deref())),
+        None => (None, None),
+    };
     Playback {
         is_playing: raw.is_playing,
         progress_ms: raw.progress_ms.unwrap_or(0),
@@ -750,7 +789,8 @@ pub(crate) fn parse_playback(raw: RawPlayback) -> Playback {
         repeat_state: raw.repeat_state.unwrap_or_else(|| "off".to_string()),
         device: raw.device.map(to_device),
         item: raw.item.as_ref().map(parse_track),
-        context_type: raw.context.and_then(|context| context.kind),
+        context_type,
+        context_uri,
     }
 }
 
@@ -791,29 +831,43 @@ pub(crate) fn parse_search(raw: RawSearch) -> SearchResults {
     }
 }
 
+pub(crate) fn inherit_album_track_metadata(track: &mut Track, album: &Album) {
+    if track.album_id.is_none() && !album.id.is_empty() {
+        track.album_id = Some(album.id.clone());
+    }
+    if track.album_name.is_none() && !album.name.is_empty() {
+        track.album_name = Some(album.name.clone());
+    }
+    if track.image_url.is_none() {
+        track.image_url = album.image_url.clone();
+    }
+}
+
 pub(crate) fn parse_album_detail(raw: RawAlbum) -> AlbumDetail {
     let album = parse_album(&raw);
-    let tracks = raw
-        .tracks
-        .map(|page| {
-            page.items
+    let (tracks, next_offset) = match raw.tracks.as_ref() {
+        Some(page) => {
+            let next_offset = page
+                .next
+                .as_deref()
+                .filter(|next| !next.is_empty())
+                .map(|next| {
+                    query_offset(next)
+                        .unwrap_or_else(|| page.offset.unwrap_or(0) + page.items.len())
+                });
+            let tracks = page
+                .items
                 .iter()
                 .map(|raw_track| {
                     let mut track = parse_track(raw_track);
-                    if track.album_id.is_none() && !album.id.is_empty() {
-                        track.album_id = Some(album.id.clone());
-                    }
-                    if track.album_name.is_none() && !album.name.is_empty() {
-                        track.album_name = Some(album.name.clone());
-                    }
-                    if track.image_url.is_none() {
-                        track.image_url = album.image_url.clone();
-                    }
+                    inherit_album_track_metadata(&mut track, &album);
                     track
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect();
+            (tracks, next_offset)
+        }
+        None => (Vec::new(), None),
+    };
     AlbumDetail {
         album,
         label: non_empty(raw.label.as_deref()),
@@ -824,7 +878,24 @@ pub(crate) fn parse_album_detail(raw: RawAlbum) -> AlbumDetail {
             .filter_map(|entry| non_empty(entry.text.as_deref()))
             .collect(),
         tracks,
+        next_offset,
     }
+}
+
+pub(crate) fn parse_album_tracks_page(
+    raw: RawPaging<Option<RawTrack>>,
+    requested_offset: usize,
+    album_id: &str,
+) -> Page<Track> {
+    to_page(raw, requested_offset, |entry| {
+        entry.map(|raw_track| {
+            let mut track = parse_track(&raw_track);
+            if track.album_id.is_none() && !album_id.is_empty() {
+                track.album_id = Some(album_id.to_string());
+            }
+            track
+        })
+    })
 }
 
 pub(crate) fn parse_saved_albums(
@@ -983,7 +1054,7 @@ mod tests {
                 "is_restricted": false,
                 "volume_percent": 65
             },
-            "context": { "type": "playlist" },
+            "context": { "type": "playlist", "uri": "spotify:playlist:playlist-42" },
             "item": {
                 "id": "track-1",
                 "name": "Midnight City",
@@ -998,6 +1069,10 @@ mod tests {
         assert_eq!(playback.progress_ms, 102_000);
         assert_eq!(playback.repeat_label(), "Track");
         assert_eq!(playback.context_label(), "Playlist");
+        assert_eq!(
+            playback.context_uri.as_deref(),
+            Some("spotify:playlist:playlist-42")
+        );
         let device = playback.device.unwrap();
         assert_eq!(device.target_id(), Some("soloist-id"));
         assert_eq!(device.volume_label(), "65%");
@@ -1118,6 +1193,7 @@ mod tests {
         assert_eq!(detail.copyrights, vec!["2026 Example"]);
         assert_eq!(detail.tracks.len(), 2);
         assert_eq!(detail.tracks[1].track_number, 2);
+        assert_eq!(detail.next_offset, None);
 
         let playlist_tracks: RawPaging<Option<RawPlaylistTrack>> = serde_json::from_value(json!({
             "items": [
@@ -1219,6 +1295,44 @@ mod tests {
     }
 
     #[test]
+    fn album_detail_tracks_next_offset_and_album_tracks_page_inherit_parent_id() {
+        let album: RawAlbum = serde_json::from_value(json!({
+            "id": "album-big",
+            "name": "Big Album",
+            "album_type": "album",
+            "total_tracks": 52,
+            "images": [raw_image("https://i.scdn.co/big.jpg", 640, 640)],
+            "tracks": {
+                "items": [
+                    { "id": "big-0", "name": "Track 0", "duration_ms": 1000 }
+                ],
+                "next": "https://api.spotify.com/v1/albums/album-big/tracks?offset=50&limit=50",
+                "total": 52,
+                "offset": 0
+            }
+        }))
+        .unwrap();
+        let detail = parse_album_detail(album);
+        assert_eq!(detail.next_offset, Some(50));
+        assert_eq!(detail.tracks[0].album_id.as_deref(), Some("album-big"));
+        assert_eq!(detail.tracks[0].album_name.as_deref(), Some("Big Album"));
+
+        let page: RawPaging<Option<RawTrack>> = serde_json::from_value(json!({
+            "items": [
+                { "id": "big-50", "name": "Track 50", "duration_ms": 1000 },
+                null
+            ],
+            "next": null,
+            "total": 52
+        }))
+        .unwrap();
+        let page = parse_album_tracks_page(page, 50, "album-big");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].album_id.as_deref(), Some("album-big"));
+        assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
     fn playlist_track_count_prefers_items_total_and_falls_back_to_tracks_total() {
         let raw: RawPaging<Option<RawPlaylist>> = serde_json::from_value(json!({
             "items": [
@@ -1244,5 +1358,30 @@ mod tests {
         assert_eq!(page.items[0].track_count, 7);
         assert_eq!(page.items[1].track_count, 5);
         assert_eq!(page.items[2].track_count, 0);
+    }
+
+    #[test]
+    fn playlists_handle_explicit_null_arrays_and_objects() {
+        let raw: RawPaging<Option<RawPlaylist>> = serde_json::from_value(json!({
+            "items": [
+                {
+                    "id": "p-null",
+                    "name": "Empty Coverless",
+                    "images": null,
+                    "owner": null,
+                    "items": null,
+                    "tracks": null,
+                    "external_urls": null
+                }
+            ]
+        }))
+        .unwrap();
+        let page = parse_playlists(raw, 0);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "p-null");
+        assert_eq!(page.items[0].name, "Empty Coverless");
+        assert_eq!(page.items[0].image_url, None);
+        assert_eq!(page.items[0].owner, "");
+        assert_eq!(page.items[0].track_count, 0);
     }
 }

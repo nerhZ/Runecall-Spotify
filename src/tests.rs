@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::api::{CACHE_KEYS, CACHE_LIKED, CACHE_TTL_SECS};
-use crate::views::{VIEW_LIBRARY_ALBUMS, VIEW_LIBRARY_LIKED, VIEW_LIBRARY_SEARCH};
+use crate::views::{SearchScope, VIEW_LIBRARY_ALBUMS, VIEW_LIBRARY_LIKED, VIEW_LIBRARY_SEARCH};
 
 #[derive(Default)]
 struct ChannelState {
@@ -760,6 +760,12 @@ fn accessory_has_text(accessories: &[Accessory], text: &str) -> bool {
         .any(|accessory| accessory.text.as_deref() == Some(text))
 }
 
+fn accessory_with_text<'a>(accessories: &'a [Accessory], text: &str) -> Option<&'a Accessory> {
+    accessories
+        .iter()
+        .find(|accessory| accessory.text.as_deref() == Some(text))
+}
+
 fn request_pairs(fake: &FakeHost) -> Vec<(String, String)> {
     fake.http_requests
         .iter()
@@ -951,6 +957,79 @@ fn playback_value(playing: bool) -> Value {
         "context": { "type": "playlist" },
         "item": track_1()
     })
+}
+
+fn playback_with_context(playing: bool, context_type: &str, context_uri: &str) -> Value {
+    let mut playback = playback_value(playing);
+    playback["context"] = json!({ "type": context_type, "uri": context_uri });
+    playback
+}
+
+fn search_results_fixture() -> Value {
+    let tracks: Vec<Value> = ["Track One", "Track Two", "Track Three", "Track Four"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut track = track_1();
+            track["id"] = json!(format!("search-track-{index}"));
+            track["name"] = json!(name);
+            track["uri"] = json!(format!("spotify:track:search-track-{index}"));
+            track
+        })
+        .collect();
+    let albums: Vec<Value> = ["First Album", "Blue Album", "Third Album", "Fourth Album"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut album = album_1();
+            album["id"] = json!(format!("search-album-{index}"));
+            album["name"] = json!(name);
+            album["uri"] = json!(format!("spotify:album:search-album-{index}"));
+            album
+        })
+        .collect();
+    let artists: Vec<Value> = [
+        "Opening Act",
+        "Hail The Sun",
+        "Hail The Sun Tribute",
+        "Fourth Artist",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, name)| {
+        let mut artist = artist_1();
+        artist["id"] = json!(format!("search-artist-{index}"));
+        artist["name"] = json!(name);
+        artist["uri"] = json!(format!("spotify:artist:search-artist-{index}"));
+        artist
+    })
+    .collect();
+    let playlists: Vec<Value> = [
+        "Playlist One",
+        "Playlist Two",
+        "Playlist Three",
+        "Playlist Four",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, name)| {
+        let mut playlist = playlist_1();
+        playlist["id"] = json!(format!("search-playlist-{index}"));
+        playlist["name"] = json!(name);
+        playlist["uri"] = json!(format!("spotify:playlist:search-playlist-{index}"));
+        playlist
+    })
+    .collect();
+    json!({
+        "tracks": { "items": tracks },
+        "albums": { "items": albums },
+        "artists": { "items": artists },
+        "playlists": { "items": playlists }
+    })
+}
+
+fn search_path(encoded_query: &str) -> String {
+    format!("/v1/search?q={encoded_query}&type=track,album,artist,playlist&limit=8")
 }
 
 const SEARCH_DAFT_PUNK_PATH: &str =
@@ -1390,9 +1469,33 @@ fn home_view_and_server_side_search_with_market() {
     assert!(list.showing_detail);
     assert_eq!(
         section_titles(list),
-        vec!["Tracks", "Albums", "Artists", "Playlists"]
+        vec!["Top Result", "Tracks", "Albums", "Playlists"]
     );
-    let track_item = &list.sections[0].items[0];
+    let filter = list.filter_dropdown.as_ref().expect("search scope filter");
+    assert_eq!(filter.value.as_deref(), Some("all"));
+    let scope_ids: Vec<&str> = filter
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(
+        scope_ids,
+        vec!["all", "tracks", "albums", "artists", "playlists"]
+    );
+    let scope_labels: Vec<&str> = filter
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(
+        scope_labels,
+        vec!["All", "Tracks", "Albums", "Artists", "Playlists"]
+    );
+    let top_result = &list.sections[0].items[0];
+    assert_eq!(top_result.title, "Daft Punk");
+    let top_actions = item_actions(top_result);
+    assert_eq!(top_actions[0].id, "open-artist");
+    let track_item = &list.sections[1].items[0];
     assert_eq!(track_item.title, "Instant Crush");
     assert!(accessory_has_tag(&track_item.accessories, "Explicit"));
     assert!(accessory_has_text(&track_item.accessories, "05:37"));
@@ -1409,11 +1512,9 @@ fn home_view_and_server_side_search_with_market() {
     let copy = action_by_id(&track_actions, "copy-link");
     assert_eq!(copy.shortcut.as_deref(), Some("Ctrl+Shift+C"));
     assert!(matches!(copy.kind, ActionKind::CopyText { .. }));
-    let album_actions = item_actions(&list.sections[1].items[0]);
+    let album_actions = item_actions(&list.sections[2].items[0]);
     assert_eq!(album_actions[0].id, "open-album");
     assert_eq!(album_actions[1].id, "play-album");
-    let artist_actions = item_actions(&list.sections[2].items[0]);
-    assert_eq!(artist_actions[0].id, "open-artist");
     let playlist_actions = item_actions(&list.sections[3].items[0]);
     assert_eq!(playlist_actions[0].id, "open-playlist");
     assert_eq!(playlist_actions[1].id, "play-playlist");
@@ -1445,16 +1546,16 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
     fake.seed_home(false);
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=0",
+        "/v1/me/albums?limit=50&offset=0",
         json!({
             "items": [{ "album": album_1() }],
-            "next": "https://api.spotify.com/v1/me/albums?offset=1&limit=25",
+            "next": "https://api.spotify.com/v1/me/albums?offset=1&limit=50",
             "total": 2
         }),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=1",
+        "/v1/me/albums?limit=50&offset=1",
         json!({
             "items": [{ "album": album_2() }],
             "next": null,
@@ -1463,16 +1564,16 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/tracks?limit=25&offset=0",
+        "/v1/me/tracks?limit=50&offset=0",
         json!({
             "items": [{ "track": track_1() }, { "track": track_2() }],
-            "next": "https://api.spotify.com/v1/me/tracks?offset=2&limit=25",
+            "next": "https://api.spotify.com/v1/me/tracks?offset=2&limit=50",
             "total": 4
         }),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/tracks?limit=25&offset=2",
+        "/v1/me/tracks?limit=50&offset=2",
         json!({
             "items": [{ "track": track_3() }, { "track": track_1() }],
             "next": null,
@@ -1495,10 +1596,9 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
     assert_eq!(grid.next_cursor.as_deref(), Some("1"));
     let album_item = &grid.sections[0].items[0];
     assert_eq!(album_item.title, "Hurry Up, We're Dreaming");
-    assert_eq!(
-        album_item.badge.as_ref().unwrap().text.as_deref(),
-        Some("2011")
-    );
+    let active_badge = album_item.badge.as_ref().unwrap();
+    assert_eq!(active_badge.text.as_deref(), Some("Paused"));
+    assert_eq!(active_badge.tone, Tone::Muted);
     let album_actions = panel_actions(album_item.actions.as_ref().unwrap());
     assert_eq!(album_actions[0].id, "open-album");
     assert_eq!(album_actions[1].id, "play-album");
@@ -1534,7 +1634,7 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
         request_pairs(&harness.fake),
         vec![(
             "GET".to_string(),
-            spotify_url("/v1/me/albums?limit=25&offset=1")
+            spotify_url("/v1/me/albums?limit=50&offset=1")
         )]
     );
     let cached_albums = harness
@@ -1590,7 +1690,7 @@ fn load_more_paginates_saved_albums_and_liked_songs() {
         request_pairs(&harness.fake),
         vec![(
             "GET".to_string(),
-            spotify_url("/v1/me/tracks?limit=25&offset=2")
+            spotify_url("/v1/me/tracks?limit=50&offset=2")
         )]
     );
     let cached_liked = harness
@@ -2486,6 +2586,7 @@ fn disconnect_deletes_tokens_clears_cache_and_refreshes_form() {
     let toast = disconnected.toast.as_ref().expect("disconnect toast");
     assert_eq!(toast.title, "Disconnected from Spotify");
     assert_eq!(toast.style, ToastStyle::Success);
+    assert_eq!(disconnected.status_bar, Some(StatusBarUpdate::Clear));
     match &form.fields[0].kind {
         FormFieldKind::Text { value, .. } => assert_eq!(value, "client-123"),
         other => panic!("unexpected client field: {other:?}"),
@@ -2541,7 +2642,7 @@ fn sync_library_indexes_connect_callbacks_and_open_context_pushes_album() {
     fake.seed_connected();
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=0",
+        "/v1/me/albums?limit=50&offset=0",
         json!({
             "items": [{ "album": album_1() }, { "album": album_2() }],
             "next": null,
@@ -2550,7 +2651,7 @@ fn sync_library_indexes_connect_callbacks_and_open_context_pushes_album() {
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/playlists?limit=25&offset=0",
+        "/v1/me/playlists?limit=50&offset=0",
         json!({
             "items": [playlist_1(), playlist_2()],
             "next": null,
@@ -2677,6 +2778,7 @@ fn sync_library_indexes_connect_callbacks_and_open_context_pushes_album() {
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/play?device_id=soloist-id")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
         ]
     );
     assert_eq!(
@@ -2796,6 +2898,7 @@ fn artist_view_loads_top_tracks_and_albums() {
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/play?device_id=soloist-id")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
         ]
     );
     for index in [0, 2] {
@@ -2850,39 +2953,39 @@ fn sync_library_fills_capacity_across_pages() {
     };
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=0",
+        "/v1/me/albums?limit=50&offset=0",
         album_page(
             0,
             10,
-            Some("https://api.spotify.com/v1/me/albums?offset=10&limit=25"),
+            Some("https://api.spotify.com/v1/me/albums?offset=10&limit=50"),
         ),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=10",
+        "/v1/me/albums?limit=50&offset=10",
         album_page(
             10,
             10,
-            Some("https://api.spotify.com/v1/me/albums?offset=20&limit=25"),
+            Some("https://api.spotify.com/v1/me/albums?offset=20&limit=50"),
         ),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=20",
+        "/v1/me/albums?limit=50&offset=20",
         album_page(20, 10, None),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/playlists?limit=25&offset=0",
+        "/v1/me/playlists?limit=50&offset=0",
         playlist_page(
             0,
             25,
-            Some("https://api.spotify.com/v1/me/playlists?offset=25&limit=25"),
+            Some("https://api.spotify.com/v1/me/playlists?offset=25&limit=50"),
         ),
     );
     fake.respond_json_path(
         "GET",
-        "/v1/me/playlists?limit=25&offset=25",
+        "/v1/me/playlists?limit=50&offset=25",
         playlist_page(25, 15, None),
     );
     let mut harness = initialized(fake);
@@ -2901,15 +3004,15 @@ fn sync_library_fills_capacity_across_pages() {
         vec![
             (
                 "GET".to_string(),
-                spotify_url("/v1/me/albums?limit=25&offset=0")
+                spotify_url("/v1/me/albums?limit=50&offset=0")
             ),
             (
                 "GET".to_string(),
-                spotify_url("/v1/me/playlists?limit=25&offset=0")
+                spotify_url("/v1/me/playlists?limit=50&offset=0")
             ),
             (
                 "GET".to_string(),
-                spotify_url("/v1/me/playlists?limit=25&offset=25")
+                spotify_url("/v1/me/playlists?limit=50&offset=25")
             ),
         ]
     );
@@ -2921,7 +3024,7 @@ fn sync_library_preserves_existing_index_when_a_collection_fails() {
     fake.seed_connected();
     fake.respond_json_path(
         "GET",
-        "/v1/me/albums?limit=25&offset=0",
+        "/v1/me/albums?limit=50&offset=0",
         json!({
             "items": [{ "album": album_1() }],
             "next": null,
@@ -2930,7 +3033,7 @@ fn sync_library_preserves_existing_index_when_a_collection_fails() {
     );
     fake.respond_error_path(
         "GET",
-        "/v1/me/playlists?limit=25&offset=0",
+        "/v1/me/playlists?limit=50&offset=0",
         500,
         "SERVER_ERROR",
         "Spotify is temporarily unavailable",
@@ -2946,11 +3049,11 @@ fn sync_library_preserves_existing_index_when_a_collection_fails() {
         vec![
             (
                 "GET".to_string(),
-                spotify_url("/v1/me/albums?limit=25&offset=0")
+                spotify_url("/v1/me/albums?limit=50&offset=0")
             ),
             (
                 "GET".to_string(),
-                spotify_url("/v1/me/playlists?limit=25&offset=0")
+                spotify_url("/v1/me/playlists?limit=50&offset=0")
             ),
         ]
     );
@@ -3053,10 +3156,10 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
     fake.seed_home(false);
     fake.respond_json_path(
         "GET",
-        "/v1/me/tracks?limit=25&offset=0",
+        "/v1/me/tracks?limit=50&offset=0",
         json!({
             "items": [{ "track": track_1() }, { "track": track_2() }],
-            "next": "https://api.spotify.com/v1/me/tracks?offset=2&limit=25",
+            "next": "https://api.spotify.com/v1/me/tracks?offset=2&limit=50",
             "total": 3
         }),
     );
@@ -3114,7 +3217,7 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
 
     harness.fake.respond_json_path(
         "GET",
-        "/v1/me/tracks?limit=25&offset=1",
+        "/v1/me/tracks?limit=50&offset=1",
         json!({
             "items": [{ "track": track_3() }],
             "next": null,
@@ -3132,7 +3235,7 @@ fn remove_liked_action_deletes_track_and_adjusts_cursor() {
         request_pairs(&harness.fake),
         vec![(
             "GET".to_string(),
-            spotify_url("/v1/me/tracks?limit=25&offset=1")
+            spotify_url("/v1/me/tracks?limit=50&offset=1")
         )]
     );
 }
@@ -3360,6 +3463,7 @@ fn launch_refresh_failure_clears_token_and_shows_expired_toast_on_setup_form() {
         "Spotify session expired - press Enter to reconnect"
     );
     assert_eq!(toast.style, ToastStyle::Error);
+    assert_eq!(frame.status_bar, Some(StatusBarUpdate::Clear));
     assert!(harness.fake.token.is_none());
     assert_eq!(harness.fake.oauth_deleted, vec!["spotify"]);
     assert!(harness.fake.http_requests.is_empty());
@@ -3410,6 +3514,7 @@ fn mid_session_refresh_failure_clears_token_and_routes_action_to_prefilled_form(
         Some("Spotify session expired. Reconnect your account.")
     );
     assert_eq!(toast.style, ToastStyle::Error);
+    assert_eq!(frame.status_bar, Some(StatusBarUpdate::Clear));
     assert!(harness.fake.token.is_none());
     assert_eq!(harness.fake.oauth_deleted, vec!["spotify"]);
     assert!(harness.fake.http_requests.is_empty());
@@ -3433,6 +3538,1352 @@ fn shutdown_returns_clean_result() {
     let (plugin, result, _) = harness.finish();
     assert!(result.is_ok());
     assert!(plugin.nav_stack.is_empty());
+}
+
+fn status_playback(
+    playing: bool,
+    duration_ms: u64,
+    progress_ms: u64,
+    image_url: Option<&str>,
+) -> Playback {
+    Playback {
+        is_playing: playing,
+        progress_ms,
+        shuffle_state: false,
+        repeat_state: "off".to_string(),
+        device: None,
+        item: Some(Track {
+            id: "track-1".to_string(),
+            name: "Midnight City".to_string(),
+            uri: "spotify:track:track-1".to_string(),
+            duration_ms,
+            explicit: false,
+            artists: vec!["M83".to_string()],
+            album_id: Some("album-1".to_string()),
+            album_name: Some("Hurry Up, We're Dreaming".to_string()),
+            image_url: image_url.map(str::to_string),
+            external_url: None,
+            is_episode: false,
+            track_number: 1,
+        }),
+        context_type: None,
+        context_uri: None,
+    }
+}
+
+#[test]
+fn status_bar_builds_playing_paused_and_none_states() {
+    let playing = status_playback(
+        true,
+        234_000,
+        102_000,
+        Some("https://i.scdn.co/image/track-1.jpg"),
+    );
+    let bar = views::build_now_playing_status_bar(Some(&playing)).expect("playing status bar");
+    assert_eq!(bar.title, "Midnight City");
+    assert_eq!(bar.subtitle.as_deref(), Some("M83 · 01:42 / 03:54"));
+    assert_eq!(
+        bar.icon.as_ref().unwrap().source,
+        IconSource::Url("https://i.scdn.co/image/track-1.jpg".to_string())
+    );
+    let progress = bar.progress.expect("progress");
+    assert!((progress - (102_000.0_f32 / 234_000.0)).abs() < 0.0001);
+    let rate = bar.progress_per_sec.expect("progress rate");
+    assert!((rate - (1000.0_f32 / 234_000.0)).abs() < 0.0001);
+    assert_eq!(
+        bar.activity,
+        Some(StatusActivity::Equalizer { active: true })
+    );
+    assert_eq!(bar.actions.len(), 3);
+
+    let toggle = &bar.actions[0];
+    assert_eq!(toggle.id, "status-toggle-playback");
+    assert_eq!(toggle.title, "Pause");
+    assert_eq!(toggle.shortcut.as_deref(), Some("Alt+1"));
+    assert_eq!(
+        toggle.icon.as_ref().unwrap().source,
+        IconSource::Named("pause".to_string())
+    );
+    match &toggle.kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected status toggle action: {other:?}"),
+    }
+
+    let previous = &bar.actions[1];
+    assert_eq!(previous.id, "status-prev-track");
+    assert_eq!(previous.title, "Previous");
+    assert_eq!(previous.shortcut.as_deref(), Some("Alt+2"));
+    assert_eq!(
+        previous.icon.as_ref().unwrap().source,
+        IconSource::Named("skip-back".to_string())
+    );
+    match &previous.kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected status previous action: {other:?}"),
+    }
+
+    let next = &bar.actions[2];
+    assert_eq!(next.id, "status-next-track");
+    assert_eq!(next.title, "Next");
+    assert_eq!(next.shortcut.as_deref(), Some("Alt+3"));
+    assert_eq!(
+        next.icon.as_ref().unwrap().source,
+        IconSource::Named("skip-forward".to_string())
+    );
+    match &next.kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected status next action: {other:?}"),
+    }
+
+    let paused = status_playback(false, 234_000, 102_000, None);
+    let bar = views::build_now_playing_status_bar(Some(&paused)).expect("paused status bar");
+    assert_eq!(bar.progress_per_sec, None);
+    assert!(bar.progress.is_some());
+    assert_eq!(
+        bar.activity,
+        Some(StatusActivity::Equalizer { active: false })
+    );
+    assert_eq!(
+        bar.icon.as_ref().unwrap().source,
+        IconSource::Named("music".to_string())
+    );
+    assert_eq!(bar.actions[0].title, "Play");
+    assert_eq!(
+        bar.actions[0].icon.as_ref().unwrap().source,
+        IconSource::Named("play".to_string())
+    );
+
+    let no_duration = status_playback(true, 0, 5000, None);
+    let bar = views::build_now_playing_status_bar(Some(&no_duration)).expect("zero duration bar");
+    assert_eq!(bar.subtitle.as_deref(), Some("M83"));
+    assert_eq!(bar.progress, None);
+    assert_eq!(bar.progress_per_sec, None);
+
+    assert!(views::build_now_playing_status_bar(None).is_none());
+    let mut without_item = status_playback(true, 234_000, 0, None);
+    without_item.item = None;
+    assert!(views::build_now_playing_status_bar(Some(&without_item)).is_none());
+
+    let frame = views::apply_status_bar(RenderFrame::noop(), Some(&playing));
+    assert_eq!(
+        frame.status_bar,
+        Some(StatusBarUpdate::Set(bar_from(&playing)))
+    );
+    let cleared = views::apply_status_bar(frame, None);
+    assert_eq!(cleared.status_bar, Some(StatusBarUpdate::Clear));
+}
+
+fn bar_from(playback: &Playback) -> StatusBar {
+    views::build_now_playing_status_bar(Some(playback)).expect("status bar")
+}
+
+#[test]
+fn status_bar_actions_route_and_refresh_status() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(true);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "album", "spotify:album:album-1"),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/pause", 204);
+    fake.respond_status_path("POST", "/v1/me/player/next", 204);
+    fake.respond_status_path("POST", "/v1/me/player/previous", 204);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    let Some(StatusBarUpdate::Set(home_bar)) = home.status_bar.as_ref() else {
+        panic!("home frame should set the status bar");
+    };
+    assert_eq!(home_bar.title, "Midnight City");
+    assert_eq!(home_bar.actions.len(), 3);
+    assert_eq!(home_bar.actions[0].shortcut.as_deref(), Some("Alt+1"));
+    harness.clear_captures();
+
+    let paused = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-playback",
+        json!({}),
+    );
+    assert_eq!(paused.nav, NavDirective::Noop);
+    assert_eq!(paused.toast.as_ref().unwrap().title, "Paused");
+    match paused.status_bar.as_ref().expect("updated status bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[0].title, "Play");
+            assert_eq!(
+                bar.activity,
+                Some(StatusActivity::Equalizer { active: false })
+            );
+        }
+        other => panic!("unexpected status bar update: {other:?}"),
+    }
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+            ("PUT".to_string(), spotify_url("/v1/me/player/pause")),
+        ]
+    );
+
+    harness.fake.http_requests.clear();
+    let next = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-next-track",
+        json!({}),
+    );
+    assert_eq!(next.toast.as_ref().unwrap().title, "Next Track");
+    assert!(matches!(next.status_bar, Some(StatusBarUpdate::Set(_))));
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("POST".to_string(), spotify_url("/v1/me/player/next")),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+        ]
+    );
+
+    harness.fake.http_requests.clear();
+    let previous = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-prev-track",
+        json!({}),
+    );
+    assert_eq!(previous.toast.as_ref().unwrap().title, "Previous Track");
+    assert!(matches!(previous.status_bar, Some(StatusBarUpdate::Set(_))));
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("POST".to_string(), spotify_url("/v1/me/player/previous")),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+        ]
+    );
+}
+
+#[test]
+fn home_now_playing_shows_playing_playlist_row_and_caches_metadata() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "playlist", "spotify:playlist:playlist-1"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1?fields=id,name,uri,images,owner(display_name)",
+        playlist_1(),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    let list = expect_list(&home);
+    assert_eq!(section_titles(list), vec!["Now Playing"]);
+    let now = &list.sections[0].items;
+    assert_eq!(now.len(), 2);
+
+    let context_item = &now[0];
+    assert_eq!(context_item.id, "home-now-playing-context");
+    assert_eq!(context_item.title, "Focus Flow");
+    assert_eq!(
+        context_item.icon.as_ref().unwrap().source,
+        IconSource::Url("https://i.scdn.co/image/playlist-1.jpg".to_string())
+    );
+    let badge = accessory_with_text(&context_item.accessories, "Playing Playlist")
+        .expect("playing playlist badge");
+    assert_eq!(badge.tone, Tone::Success);
+    let context_actions = item_actions(context_item);
+    assert_eq!(context_actions[0].id, "open-playlist");
+    match &context_actions[0].kind {
+        ActionKind::Callback { payload } => {
+            assert_eq!(payload["id"], "playlist-1");
+            assert_eq!(payload["title"], "Focus Flow");
+            assert_eq!(payload["uri"], "spotify:playlist:playlist-1");
+            assert_eq!(
+                payload["image_url"],
+                "https://i.scdn.co/image/playlist-1.jpg"
+            );
+        }
+        other => panic!("unexpected playing playlist action: {other:?}"),
+    }
+
+    let track_item = &now[1];
+    assert_eq!(track_item.id, "home-now-playing");
+    let track_actions = item_actions(track_item);
+    assert_eq!(track_actions[0].id, "toggle-playback");
+    assert_eq!(track_actions[1].id, "open-playlist");
+    match &track_actions[1].kind {
+        ActionKind::Callback { payload } => assert_eq!(payload["id"], "playlist-1"),
+        other => panic!("unexpected track secondary action: {other:?}"),
+    }
+    assert_eq!(track_actions[2].id, "open-album");
+    assert_eq!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .filter(|request| request.url.contains("/v1/playlists/playlist-1?fields="))
+            .count(),
+        1
+    );
+
+    harness.fake.http_requests.clear();
+    let reopened = harness.open("library", "", json!({}));
+    let list = expect_list(&reopened);
+    assert_eq!(list.sections[0].items[0].title, "Focus Flow");
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| { !request.url.contains("/v1/playlists/playlist-1?fields=") })
+    );
+}
+
+#[test]
+fn home_now_playing_shows_album_context_without_extra_api_calls() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(false, "album", "spotify:album:album-1"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    let list = expect_list(&home);
+    let now = &list.sections[0].items;
+    assert_eq!(now.len(), 2);
+
+    let context_item = &now[0];
+    assert_eq!(context_item.id, "home-now-playing-context");
+    assert_eq!(context_item.title, "Hurry Up, We're Dreaming");
+    let badge =
+        accessory_with_text(&context_item.accessories, "Paused").expect("paused album badge");
+    assert_eq!(badge.tone, Tone::Muted);
+    let context_actions = item_actions(context_item);
+    assert_eq!(context_actions[0].id, "open-album");
+    match &context_actions[0].kind {
+        ActionKind::Callback { payload } => assert_eq!(payload["id"], "album-1"),
+        other => panic!("unexpected playing album action: {other:?}"),
+    }
+    let track_actions = item_actions(&now[1]);
+    assert_eq!(track_actions[0].id, "toggle-playback");
+    assert_eq!(track_actions[1].id, "open-album");
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| !request.url.contains("/v1/playlists/")
+                && !request.url.contains("/v1/albums/"))
+    );
+}
+
+#[test]
+fn playlist_and_saved_album_grids_promote_active_items_with_badges() {
+    let mut playlist_fake = FakeHost::default();
+    playlist_fake.seed_connected();
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "playlist", "spotify:playlist:playlist-1"),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1?fields=id,name,uri,images,owner(display_name)",
+        playlist_1(),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/playlists?limit=50&offset=0",
+        json!({
+            "items": [playlist_2(), playlist_1()],
+            "next": null,
+            "total": 2
+        }),
+    );
+    let mut playlists = initialized(playlist_fake);
+    let home = playlists.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let grid_frame =
+        playlists.search_changed("library", VIEW_LIBRARY_SEARCH, "", Some("playlists"));
+    let grid = expect_grid(&grid_frame);
+    assert_eq!(grid.sections[0].items.len(), 2);
+    let first = &grid.sections[0].items[0];
+    let second = &grid.sections[0].items[1];
+    assert_eq!(first.title, "Focus Flow");
+    assert_eq!(second.title, "Night Drive");
+    let badge = first.badge.as_ref().expect("playing badge");
+    assert_eq!(badge.text.as_deref(), Some("Playing"));
+    assert_eq!(badge.tone, Tone::Success);
+    assert_eq!(
+        panel_actions(first.actions.as_ref().unwrap())[0].id,
+        "open-playlist"
+    );
+    assert_eq!(
+        second.badge.as_ref().unwrap().text.as_deref(),
+        Some("5 tracks")
+    );
+
+    let mut album_fake = FakeHost::default();
+    album_fake.seed_connected();
+    album_fake.seed_home(false);
+    album_fake.respond_json_path(
+        "GET",
+        "/v1/me/albums?limit=50&offset=0",
+        json!({
+            "items": [{ "album": album_2() }, { "album": album_1() }],
+            "next": null,
+            "total": 2
+        }),
+    );
+    let mut albums = initialized(album_fake);
+    let home = albums.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let grid_frame = albums.search_changed("library", VIEW_LIBRARY_SEARCH, "", Some("albums"));
+    let grid = expect_grid(&grid_frame);
+    let first = &grid.sections[0].items[0];
+    let second = &grid.sections[0].items[1];
+    assert_eq!(first.title, "Hurry Up, We're Dreaming");
+    assert_eq!(second.title, "Random Access Memories");
+    let badge = first.badge.as_ref().expect("paused badge");
+    assert_eq!(badge.text.as_deref(), Some("Paused"));
+    assert_eq!(badge.tone, Tone::Muted);
+    assert_eq!(
+        panel_actions(first.actions.as_ref().unwrap())[0].id,
+        "open-album"
+    );
+    assert_eq!(second.badge.as_ref().unwrap().text.as_deref(), Some("2013"));
+}
+
+#[test]
+fn active_track_rows_show_playing_or_paused_badge_in_playlist_and_album_views() {
+    let mut playlist_fake = FakeHost::default();
+    playlist_fake.seed_connected();
+    let mut playing_playlist =
+        playback_with_context(true, "playlist", "spotify:playlist:playlist-1");
+    playing_playlist["item"] = track_2();
+    playlist_fake.respond_json_path("GET", "/v1/me/player", playing_playlist);
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1?fields=id,name,uri,images,owner(display_name)",
+        playlist_1(),
+    );
+    playlist_fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1/items?limit=50&offset=0",
+        json!({
+            "items": [{ "item": track_1() }, { "item": track_2() }],
+            "next": null,
+            "total": 2
+        }),
+    );
+    let mut harness = initialized(playlist_fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing-context",
+        "open-playlist",
+        json!({
+            "id": "playlist-1",
+            "title": "Focus Flow",
+            "uri": "spotify:playlist:playlist-1",
+            "image_url": "https://i.scdn.co/image/playlist-1.jpg"
+        }),
+    );
+    let list = expect_list(&pushed);
+    assert_eq!(list.id, "playlist-playlist-1");
+    assert!(!accessory_has_text(
+        &list.sections[0].items[0].accessories,
+        "Playing"
+    ));
+    let playing_badge = accessory_with_text(&list.sections[0].items[1].accessories, "Playing")
+        .expect("playing row badge");
+    assert_eq!(playing_badge.tone, Tone::Success);
+
+    let mut album_fake = FakeHost::default();
+    album_fake.seed_connected();
+    let mut paused_album = playback_with_context(false, "album", "spotify:album:album-1");
+    paused_album["item"] = track_2();
+    album_fake.respond_json_path("GET", "/v1/me/player", paused_album);
+    album_fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    album_fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    album_fake.respond_json_path(
+        "GET",
+        "/v1/albums/album-1",
+        album_detail(album_1(), vec![track_1(), track_2()]),
+    );
+    let mut harness = initialized(album_fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing-context",
+        "open-album",
+        json!({
+            "id": "album-1",
+            "title": "Hurry Up, We're Dreaming",
+            "uri": "spotify:album:album-1",
+            "image_url": "https://i.scdn.co/image/album-1.jpg"
+        }),
+    );
+    let list = expect_list(&pushed);
+    assert_eq!(list.id, "album-album-1");
+    assert!(!accessory_has_text(
+        &list.sections[0].items[0].accessories,
+        "Paused"
+    ));
+    let paused_badge = accessory_with_text(&list.sections[0].items[1].accessories, "Paused")
+        .expect("paused row badge");
+    assert_eq!(paused_badge.tone, Tone::Muted);
+}
+
+#[test]
+fn compact_all_search_promotes_top_result_and_limits_each_section() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        &search_path("Hail%20The%20Sun"),
+        search_results_fixture(),
+    );
+    fake.respond_json_path(
+        "GET",
+        &search_path("Blue%20Album"),
+        search_results_fixture(),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    let home_list = expect_list(&home);
+    let home_filter = home_list.filter_dropdown.as_ref().expect("home tabs");
+    let home_labels: Vec<&str> = home_filter
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(
+        home_labels,
+        vec!["Home", "Saved Albums", "Playlists", "Liked Songs"]
+    );
+    harness.clear_captures();
+
+    let searched = harness.search_changed("library", VIEW_LIBRARY_SEARCH, "Hail The Sun", None);
+    let list = expect_list(&searched);
+    assert_eq!(list.id, "library-search-all");
+    assert_eq!(
+        section_titles(list),
+        vec!["Top Result", "Tracks", "Albums", "Artists", "Playlists"]
+    );
+    let top = &list.sections[0].items[0];
+    assert_eq!(top.title, "Hail The Sun");
+    assert!(accessory_has_tag(&top.accessories, "Top Result"));
+    let top_actions = item_actions(top);
+    assert_eq!(top_actions[0].id, "open-artist");
+    assert_eq!(list.sections[1].items.len(), 3);
+    assert_eq!(list.sections[2].items.len(), 3);
+    assert_eq!(list.sections[3].items.len(), 3);
+    assert_eq!(list.sections[4].items.len(), 3);
+    assert!(
+        list.sections[3]
+            .items
+            .iter()
+            .all(|item| item.title != "Hail The Sun")
+    );
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url(&search_path("Hail%20The%20Sun"))
+        )]
+    );
+
+    harness.fake.http_requests.clear();
+    let searched = harness.search_changed("library", "library-search-all", "Blue Album", None);
+    let list = expect_list(&searched);
+    assert_eq!(section_titles(list)[0], "Top Result");
+    let top = &list.sections[0].items[0];
+    assert_eq!(top.title, "Blue Album");
+    assert!(accessory_has_tag(&top.accessories, "Top Result"));
+    assert_eq!(item_actions(top)[0].id, "open-album");
+    let albums_section = list
+        .sections
+        .iter()
+        .find(|section| section.title.as_deref() == Some("Albums"))
+        .expect("albums section");
+    assert_eq!(albums_section.items.len(), 3);
+    assert!(
+        albums_section
+            .items
+            .iter()
+            .all(|item| item.title != "Blue Album")
+    );
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![("GET".to_string(), spotify_url(&search_path("Blue%20Album")))]
+    );
+}
+
+#[test]
+fn dynamic_search_scope_tabs_reuse_cached_results_and_render_grids() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        &search_path("Hail%20The%20Sun"),
+        search_results_fixture(),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let searched = harness.search_changed("library", VIEW_LIBRARY_SEARCH, "Hail The Sun", None);
+    assert_eq!(expect_list(&searched).id, "library-search-all");
+    harness.fake.http_requests.clear();
+
+    let tracks_frame = harness.search_changed(
+        "library",
+        "library-search-all",
+        "Hail The Sun",
+        Some("tracks"),
+    );
+    let tracks = expect_list(&tracks_frame);
+    assert_eq!(tracks.id, "library-search-tracks");
+    assert_eq!(
+        tracks.filter_dropdown.as_ref().unwrap().value.as_deref(),
+        Some("tracks")
+    );
+    assert_eq!(section_titles(tracks), vec!["Tracks"]);
+    assert_eq!(tracks.sections[0].items.len(), 4);
+    assert_eq!(tracks.sections[0].items[0].title, "Track One");
+
+    let artists_frame = harness.search_changed(
+        "library",
+        "library-search-tracks",
+        "Hail The Sun",
+        Some("artists"),
+    );
+    let artists = expect_list(&artists_frame);
+    assert_eq!(artists.id, "library-search-artists");
+    assert_eq!(section_titles(artists), vec!["Artists"]);
+    assert_eq!(artists.sections[0].items.len(), 4);
+    assert!(
+        artists.sections[0]
+            .items
+            .iter()
+            .any(|item| item.title == "Hail The Sun")
+    );
+
+    let albums_frame = harness.search_changed(
+        "library",
+        "library-search-artists",
+        "Hail The Sun",
+        Some("albums"),
+    );
+    let albums = expect_grid(&albums_frame);
+    assert_eq!(albums.id, "library-search-albums");
+    assert_eq!(albums.columns, 5);
+    assert_eq!(albums.aspect, GridAspect::Square);
+    assert_eq!(albums.fit, ImageFit::Cover);
+    assert!(!albums.client_filtering);
+    assert_eq!(
+        albums.filter_dropdown.as_ref().unwrap().value.as_deref(),
+        Some("albums")
+    );
+    assert_eq!(albums.items_len_for_test(), 4);
+    let first_album_actions = panel_actions(albums.sections[0].items[0].actions.as_ref().unwrap());
+    assert_eq!(first_album_actions[0].id, "open-album");
+    assert_eq!(first_album_actions[1].id, "play-album");
+
+    let playlists_frame = harness.search_changed(
+        "library",
+        "library-search-albums",
+        "Hail The Sun",
+        Some("playlists"),
+    );
+    let playlists = expect_grid(&playlists_frame);
+    assert_eq!(playlists.id, "library-search-playlists");
+    assert!(!playlists.client_filtering);
+    assert_eq!(playlists.items_len_for_test(), 4);
+    let first_playlist_actions =
+        panel_actions(playlists.sections[0].items[0].actions.as_ref().unwrap());
+    assert_eq!(first_playlist_actions[0].id, "open-playlist");
+    assert_eq!(first_playlist_actions[1].id, "play-playlist");
+
+    let all_frame = harness.search_changed(
+        "library",
+        "library-search-playlists",
+        "Hail The Sun",
+        Some("all"),
+    );
+    let all = expect_list(&all_frame);
+    assert_eq!(all.id, "library-search-all");
+    assert_eq!(section_titles(all)[0], "Top Result");
+
+    assert!(
+        harness.fake.http_requests.is_empty(),
+        "switching scopes must reuse cached SearchResults"
+    );
+}
+
+#[test]
+fn inline_prefixes_prompt_and_switch_scopes_without_extra_api_calls() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        &search_path("Hail%20The%20Sun"),
+        search_results_fixture(),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    harness.fake.http_requests.clear();
+
+    let prompt_cases = [
+        ("a", "albums", "Keep typing to search albums..."),
+        ("album", "albums", "Keep typing to search albums..."),
+        ("ar", "artists", "Keep typing to search artists..."),
+        ("artist", "artists", "Keep typing to search artists..."),
+        ("p", "playlists", "Keep typing to search playlists..."),
+        (
+            "playlist",
+            "playlists",
+            "Keep typing to search playlists...",
+        ),
+        ("t", "tracks", "Keep typing to search tracks..."),
+        ("track", "tracks", "Keep typing to search tracks..."),
+    ];
+    let mut current_view = "library-search".to_string();
+    for (raw, scope_id, title) in prompt_cases {
+        let frame = harness.search_changed("library", &current_view, raw, None);
+        let list = expect_list(&frame);
+        assert_eq!(list.id, format!("library-search-{scope_id}"));
+        assert_eq!(
+            list.filter_dropdown.as_ref().unwrap().value.as_deref(),
+            Some(scope_id)
+        );
+        let empty = list.empty_state.as_ref().expect("prefix prompt");
+        assert_eq!(empty.title, title);
+        assert_eq!(frame.search_text.as_deref(), Some(raw));
+        current_view = list.id.clone();
+    }
+    assert!(
+        harness.fake.http_requests.is_empty(),
+        "prefix-only prompts must not call Spotify"
+    );
+
+    let albums_frame = harness.search_changed("library", &current_view, "a Hail The Sun", None);
+    let albums = expect_grid(&albums_frame);
+    assert_eq!(albums.id, "library-search-albums");
+    assert_eq!(albums.items_len_for_test(), 4);
+    assert_eq!(albums_frame.search_text.as_deref(), Some("a Hail The Sun"));
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url(&search_path("Hail%20The%20Sun"))
+        )]
+    );
+
+    harness.fake.http_requests.clear();
+    let artists_frame =
+        harness.search_changed("library", "library-search-albums", "ar Hail The Sun", None);
+    let artists = expect_list(&artists_frame);
+    assert_eq!(artists.id, "library-search-artists");
+    assert_eq!(artists.sections[0].items.len(), 4);
+    assert_eq!(
+        artists_frame.search_text.as_deref(),
+        Some("ar Hail The Sun")
+    );
+
+    let playlists_frame =
+        harness.search_changed("library", "library-search-artists", "p Hail The Sun", None);
+    let playlists = expect_grid(&playlists_frame);
+    assert_eq!(playlists.id, "library-search-playlists");
+    assert_eq!(playlists.items_len_for_test(), 4);
+
+    let tracks_frame = harness.search_changed(
+        "library",
+        "library-search-playlists",
+        "t Hail The Sun",
+        None,
+    );
+    let tracks = expect_list(&tracks_frame);
+    assert_eq!(tracks.id, "library-search-tracks");
+    assert_eq!(tracks.sections[0].items.len(), 4);
+    assert!(
+        harness.fake.http_requests.is_empty(),
+        "inline scope changes for the same stripped query must reuse cached results"
+    );
+
+    let cleared = harness.search_changed("library", "library-search-tracks", "", None);
+    let home = expect_list(&cleared);
+    assert_eq!(home.id, VIEW_LIBRARY_SEARCH);
+    assert_eq!(
+        home.filter_dropdown.as_ref().unwrap().value.as_deref(),
+        Some("search")
+    );
+    let labels: Vec<&str> = home
+        .filter_dropdown
+        .as_ref()
+        .unwrap()
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["Home", "Saved Albums", "Playlists", "Liked Songs"]
+    );
+    assert_eq!(cleared.search_text.as_deref(), Some(""));
+    assert!(harness.fake.http_requests.is_empty());
+}
+
+#[test]
+fn manual_scope_override_survives_editing_prefixed_query() {
+    let mut state = views::LibraryState::fresh("");
+    state.apply_search_query("a foo");
+    assert_eq!(state.search_scope, SearchScope::Albums);
+    assert_eq!(state.search_effective_query, "foo");
+
+    state.set_search_scope(SearchScope::Tracks);
+    assert_eq!(state.search_scope, SearchScope::Tracks);
+    state.apply_search_query("a foo2");
+    assert_eq!(state.search_scope, SearchScope::Tracks);
+    assert_eq!(state.search_effective_query, "foo2");
+
+    state.apply_search_query("p bar");
+    assert_eq!(state.search_scope, SearchScope::Playlists);
+    assert_eq!(state.search_effective_query, "bar");
+
+    state.apply_search_query("");
+    assert_eq!(state.search_scope, SearchScope::All);
+    assert!(state.search_effective_query.is_empty());
+}
+
+#[test]
+fn inline_prefix_parser_handles_aliases_and_case_insensitively() {
+    let parsed = views::parse_search_query("A Hail The Sun");
+    assert!(parsed.has_prefix);
+    assert_eq!(parsed.scope, SearchScope::Albums);
+    assert_eq!(parsed.query, "Hail The Sun");
+    for (raw, scope, query) in [
+        ("album blue", SearchScope::Albums, "blue"),
+        ("AR hail", SearchScope::Artists, "hail"),
+        ("Artist hail", SearchScope::Artists, "hail"),
+        ("P focus", SearchScope::Playlists, "focus"),
+        ("playlist focus", SearchScope::Playlists, "focus"),
+        ("T night", SearchScope::Tracks, "night"),
+        ("track night", SearchScope::Tracks, "night"),
+        ("night", SearchScope::All, "night"),
+    ] {
+        let parsed = views::parse_search_query(raw);
+        assert_eq!(parsed.scope, scope, "{raw}");
+        assert_eq!(parsed.query, query, "{raw}");
+    }
+    let prefix_only = views::parse_search_query("ar");
+    assert!(prefix_only.has_prefix);
+    assert_eq!(prefix_only.scope, SearchScope::Artists);
+    assert!(prefix_only.query.is_empty());
+}
+
+#[test]
+fn searching_in_playlist_auto_loads_remaining_pages() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let first_page: Vec<Value> = (0..50).map(|_| json!({ "item": track_1() })).collect();
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1/items?limit=50&offset=0",
+        json!({
+            "items": first_page,
+            "next": "https://api.spotify.com/v1/playlists/playlist-1/items?offset=50&limit=50",
+            "total": 51
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-1/items?limit=50&offset=50",
+        json!({
+            "items": [{ "item": track_3() }],
+            "next": null,
+            "total": 51
+        }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-playlist-0",
+        "open-playlist",
+        json!({
+            "id": "playlist-1",
+            "title": "Focus Flow",
+            "uri": "spotify:playlist:playlist-1",
+            "image_url": "https://i.scdn.co/image/playlist-1.jpg"
+        }),
+    );
+    let list = expect_list(&pushed);
+    assert!(list.has_more);
+    assert_eq!(list.next_cursor.as_deref(), Some("50"));
+    assert_eq!(list.sections[0].items.len(), 50);
+    harness.fake.http_requests.clear();
+
+    let full = harness.search_changed("library", "playlist-playlist-1", "needle", None);
+    assert_eq!(full.nav, NavDirective::Replace);
+    let list = expect_list(&full);
+    assert_eq!(list.id, "playlist-playlist-1");
+    assert!(list.client_filtering);
+    assert!(!list.has_more);
+    assert!(list.next_cursor.is_none());
+    assert_eq!(list.sections[0].items.len(), 51);
+    assert_eq!(list.sections[0].items[50].title, "Instant Crush");
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url("/v1/playlists/playlist-1/items?limit=50&offset=50")
+        )]
+    );
+}
+
+#[test]
+fn searching_in_album_auto_loads_remaining_tracks_and_inherits_metadata() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let mut album = album_1();
+    album["id"] = json!("album-big");
+    album["name"] = json!("Big Album");
+    album["uri"] = json!("spotify:album:album-big");
+    album["total_tracks"] = json!(52);
+    album["images"] = json!([image("https://i.scdn.co/image/big-parent.jpg", 640, 640)]);
+    let first_tracks: Vec<Value> = (0..50)
+        .map(|index| {
+            json!({
+                "id": format!("big-{index}"),
+                "name": format!("Big Track {index}"),
+                "duration_ms": 60000,
+                "track_number": index + 1
+            })
+        })
+        .collect();
+    album["tracks"] = json!({
+        "items": first_tracks,
+        "next": "https://api.spotify.com/v1/albums/album-big/tracks?offset=50&limit=50",
+        "total": 52,
+        "offset": 0
+    });
+    fake.respond_json_path("GET", "/v1/albums/album-big", album);
+    fake.respond_json_path(
+        "GET",
+        "/v1/albums/album-big/tracks?limit=50&offset=50",
+        json!({
+            "items": [
+                { "id": "big-50", "name": "Big Track 50", "duration_ms": 61000, "track_number": 51 },
+                { "id": "big-51", "name": "Big Track 51", "duration_ms": 62000, "track_number": 52 }
+            ],
+            "next": null,
+            "total": 52
+        }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "search-album-0",
+        "open-album",
+        json!({
+            "id": "album-big",
+            "title": "Big Album",
+            "uri": "spotify:album:album-big",
+            "image_url": "https://i.scdn.co/image/big-parent.jpg"
+        }),
+    );
+    let list = expect_list(&pushed);
+    assert_eq!(list.id, "album-album-big");
+    assert!(list.has_more);
+    assert_eq!(list.next_cursor.as_deref(), Some("50"));
+    assert_eq!(list.sections[0].items.len(), 50);
+    harness.fake.http_requests.clear();
+
+    let full = harness.search_changed("library", "album-album-big", "big 50", None);
+    assert_eq!(full.nav, NavDirective::Replace);
+    let list = expect_list(&full);
+    assert_eq!(list.id, "album-album-big");
+    assert!(list.client_filtering);
+    assert!(!list.has_more);
+    assert!(list.next_cursor.is_none());
+    assert_eq!(list.sections[0].items.len(), 52);
+    let last = &list.sections[0].items[51];
+    assert_eq!(last.title, "Big Track 51");
+    assert_eq!(
+        last.icon.as_ref().unwrap().source,
+        IconSource::Url("https://i.scdn.co/image/big-parent.jpg".to_string())
+    );
+    let album_label = last
+        .detail
+        .as_ref()
+        .expect("track detail")
+        .metadata
+        .iter()
+        .find_map(|item| match item {
+            MetadataItem::Label { title, value, .. } if title == "Album" => Some(value.as_str()),
+            _ => None,
+        });
+    assert_eq!(album_label, Some("Big Album"));
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url("/v1/albums/album-big/tracks?limit=50&offset=50")
+        )]
+    );
+}
+
+#[test]
+fn searching_in_liked_songs_auto_loads_remaining_pages() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/tracks?limit=50&offset=0",
+        json!({
+            "items": [{ "track": track_1() }, { "track": track_2() }],
+            "next": "https://api.spotify.com/v1/me/tracks?offset=2&limit=50",
+            "total": 4
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/tracks?limit=50&offset=2",
+        json!({
+            "items": [{ "track": track_3() }, { "track": track_1() }],
+            "next": null,
+            "total": 4
+        }),
+    );
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert_eq!(expect_list(&home).id, VIEW_LIBRARY_SEARCH);
+    let liked = harness.search_changed("library", VIEW_LIBRARY_SEARCH, "", Some("liked"));
+    let list = expect_list(&liked);
+    assert!(list.has_more);
+    assert_eq!(list.next_cursor.as_deref(), Some("2"));
+    harness.fake.http_requests.clear();
+
+    let full = harness.search_changed("library", VIEW_LIBRARY_LIKED, "instant", Some("liked"));
+    let list = expect_list(&full);
+    assert_eq!(list.id, VIEW_LIBRARY_LIKED);
+    assert!(list.client_filtering);
+    assert!(!list.has_more);
+    assert!(list.next_cursor.is_none());
+    assert_eq!(list.sections[0].items.len(), 4);
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "GET".to_string(),
+            spotify_url("/v1/me/tracks?limit=50&offset=2")
+        )]
+    );
+}
+
+#[test]
+fn offline_token_lookup_preserves_stored_token_on_launch() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.oauth_token_error = Some("network unreachable while reading stored token".to_string());
+    let mut harness = initialized(fake);
+
+    let frame = harness.open("library", "", json!({}));
+    let form = expect_form(&frame);
+    assert_eq!(form.id, VIEW_ACCOUNT);
+    assert_eq!(form.submit_label, "Connect Spotify");
+    assert!(
+        frame.toast.is_none(),
+        "transient offline errors must not show the expired-session toast"
+    );
+    assert_eq!(
+        harness.fake.token.as_deref(),
+        Some("access-token"),
+        "stored token must remain intact on transient errors"
+    );
+    assert!(harness.fake.oauth_deleted.is_empty());
+    assert!(harness.fake.http_requests.is_empty());
+
+    let (plugin, result, _) = harness.finish();
+    assert!(result.is_ok());
+    assert_eq!(plugin.root_view_id(), VIEW_ACCOUNT);
+}
+
+#[test]
+fn standalone_next_track_falls_back_to_related_artist_tracks() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 15_000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "device": {
+                "id": "soloist-id",
+                "name": "Spotifast Soloist",
+                "type": "Speaker",
+                "is_active": true,
+                "is_restricted": false,
+                "volume_percent": 50
+            },
+            "item": {
+                "id": "t-current",
+                "name": "Solo Song",
+                "uri": "spotify:track:t-current",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Hail The Sun" }],
+                "album": { "id": "al1", "name": "Album One", "images": [] },
+                "type": "track"
+            },
+            "context": null
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("POST", "/v1/me/player/next", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/search?q=artist%3A%22Hail%20The%20Sun%22&type=track&limit=10",
+        json!({
+            "tracks": {
+                "items": [
+                    {
+                        "id": "t-current",
+                        "name": "Solo Song",
+                        "uri": "spotify:track:t-current",
+                        "duration_ms": 180_000,
+                        "artists": [{ "id": "a1", "name": "Hail The Sun" }],
+                        "type": "track"
+                    },
+                    {
+                        "id": "t-next",
+                        "name": "Next Related",
+                        "uri": "spotify:track:t-next",
+                        "duration_ms": 200_000,
+                        "artists": [{ "id": "a1", "name": "Hail The Sun" }],
+                        "type": "track"
+                    }
+                ]
+            }
+        }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/play", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness.fake.http_requests.clear();
+
+    let skipped = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-next-track",
+        json!({}),
+    );
+    assert_eq!(skipped.toast.as_ref().unwrap().title, "Next Track");
+    assert_eq!(
+        skipped.toast.as_ref().unwrap().message.as_deref(),
+        Some("Playing Next Related")
+    );
+    match skipped.status_bar.as_ref().expect("updated status bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.title, "Next Related");
+            assert_eq!(
+                bar.activity,
+                Some(StatusActivity::Equalizer { active: true })
+            );
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+    let play_req = harness
+        .fake
+        .http_requests
+        .iter()
+        .find(|req| req.method == "PUT" && req.url.ends_with("/v1/me/player/play"))
+        .expect("fallback play request");
+    let body: Value = serde_json::from_str(play_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["uris"], json!(["spotify:track:t-next"]));
+}
+
+#[test]
+fn standalone_next_track_with_repeat_track_replays_current_track() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 90_000,
+            "shuffle_state": false,
+            "repeat_state": "track",
+            "item": {
+                "id": "t-loop",
+                "name": "Loop Me",
+                "uri": "spotify:track:t-loop",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Artist" }],
+                "type": "track"
+            },
+            "context": null
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("POST", "/v1/me/player/next", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/play", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness.fake.http_requests.clear();
+
+    let skipped = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-next-track",
+        json!({}),
+    );
+    assert_eq!(skipped.toast.as_ref().unwrap().title, "Replaying track");
+    let play_req = harness
+        .fake
+        .http_requests
+        .iter()
+        .find(|req| req.method == "PUT" && req.url.ends_with("/v1/me/player/play"))
+        .expect("replay play request");
+    let body: Value = serde_json::from_str(play_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["uris"], json!(["spotify:track:t-loop"]));
+}
+
+#[test]
+fn playlists_tab_loads_playlist_with_null_images() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("GET", "/v1/me/player", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/playlists?limit=50&offset=0",
+        json!({
+            "items": [
+                {
+                    "id": "p-empty",
+                    "name": "Coverless Playlist",
+                    "uri": "spotify:playlist:p-empty",
+                    "images": null,
+                    "owner": null,
+                    "items": null,
+                    "tracks": { "total": 0 },
+                    "external_urls": null
+                }
+            ],
+            "next": null,
+            "total": 1,
+            "offset": 0
+        }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let frame = harness.search_changed("library", VIEW_LIBRARY_SEARCH, "", Some("playlists"));
+    let grid = expect_grid(&frame);
+    assert_eq!(grid.items_len_for_test(), 1);
+    assert_eq!(grid.sections[0].items[0].title, "Coverless Playlist");
 }
 
 trait GridViewTestExt {

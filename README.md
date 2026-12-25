@@ -8,9 +8,11 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 
 - **Account setup guide**: the setup form opens with a short hint pointing to the inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
 - **Spotify (`sp`) library hub** with filter tabs:
-  - **Search**: home view with Now Playing (including the active device), Recently Played, and Top Tracks, then debounced server-side search across tracks, albums, artists, and playlists.
-  - **Saved Albums** and **Playlists**: 5-column square cover grids with pagination.
+  - **Search**: home view with Now Playing (including the active device, plus the playing playlist or album), Recently Played, and Top Tracks. Non-empty queries switch to dynamic **All / Tracks / Albums / Artists / Playlists** scopes that reuse cached results, support inline prefixes (`a`, `album`, `ar`, `artist`, `p`, `playlist`, `t`, `track`), promote a strong Top Result, and render Albums and Playlists as cover grids.
+  - **Saved Albums** and **Playlists**: 5-column square cover grids with 50-item pages. The playing playlist or album is promoted to the first tile with a Playing or Paused badge.
   - **Liked Songs**: paginated track list with play, open album, queue, remove with confirmation, switch device, web player, and copy link actions.
+  - **Auto-load on search**: searching inside paginated Playlists, Saved Albums, Saved Playlists, Liked Songs, or Album tracklists automatically loads remaining pages up to 500 items, then filters the complete list locally at 0 ms.
+- **Now Playing status bar**: displays track art, title, artist, elapsed and total time, live progress, equalizer activity, and three shortcuts: `Alt+1` Play/Pause, `Alt+2` Previous, and `Alt+3` Next. It is refreshed after playback actions and cleared on disconnect or session expiry.
 - **Spotifast + Soloist Connect support**:
   - Ranks non-restricted devices with your preferred device (exact ID, then name substring) first, then the active device, Soloist, Spotifast, Computer, and remaining devices. After an active device returns `403 Restriction violated`, non-preferred active devices are deferred to the end of recovery so the idle Soloist player is tried first.
   - Recovers from `404` / `NO_ACTIVE_DEVICE` and `403 Restriction violated` playback errors across up to four ranked candidates, targeting each with `device_id` and transferring with `play: false` when needed.
@@ -24,7 +26,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 - **Playback actions** with shortcuts: Add to Queue (`Ctrl+Q`), Like / Unlike (`Ctrl+L`), Copy Link (`Ctrl+Shift+C`), Switch Device (`Ctrl+Shift+D`), and Toggle Detail (`Ctrl+D`).
 - **No-view commands** for play/pause, next track, previous track, and like/unlike current track.
 - **Root search index**: saved playlists and albums are indexed as Connect-backed `library` callbacks, rebuilt by `sync-library` and refreshed best-effort when browsing saved collections.
-- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to the prefilled Connect form, and 60 second host caching for saved collections, recent tracks, and top tracks.
+- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to the prefilled Connect form, offline-safe token preservation for transient errors, and 60 second host caching for saved collections, recent tracks, and top tracks.
 
 ## Spotify app setup
 

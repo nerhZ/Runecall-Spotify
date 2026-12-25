@@ -8,12 +8,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::model::{
-    Album, AlbumDetail, Artist, Device, Page, Playback, RawAlbum, RawArtist, RawArtistTopTracks,
-    RawDevices, RawPaging, RawPlayback, RawPlaylistTrack, RawRecentlyPlayed, RawSavedAlbum,
-    RawSavedTrack, RawSearch, RawTrack, SearchResults, Track, parse_album_detail, parse_artist,
-    parse_artist_albums, parse_artist_top_tracks, parse_devices, parse_playback,
-    parse_playlist_tracks, parse_playlists, parse_recently_played, parse_saved_albums,
-    parse_saved_tracks, parse_search, parse_top_tracks,
+    Album, AlbumDetail, Artist, Device, Page, Playback, Playlist, RawAlbum, RawArtist,
+    RawArtistTopTracks, RawDevices, RawPaging, RawPlayback, RawPlaylist, RawPlaylistTrack,
+    RawRecentlyPlayed, RawSavedAlbum, RawSavedTrack, RawSearch, RawTrack, SearchResults, Track,
+    parse_album_detail, parse_album_tracks_page, parse_artist, parse_artist_albums,
+    parse_artist_top_tracks, parse_devices, parse_playback, parse_playlist, parse_playlist_tracks,
+    parse_playlists, parse_recently_played, parse_saved_albums, parse_saved_tracks, parse_search,
+    parse_top_tracks,
 };
 use crate::util::percent_encode;
 
@@ -33,6 +34,7 @@ pub const SCOPES: [&str; 9] = [
     "user-read-recently-played",
     "user-top-read",
 ];
+pub const PAGE_SIZE: usize = 50;
 pub const CACHE_TTL_SECS: u64 = 60;
 pub const CACHE_PLAYLISTS: &str = "spotify:v1:playlists";
 pub const CACHE_ALBUMS: &str = "spotify:v1:saved_albums";
@@ -51,7 +53,7 @@ pub const NO_DEVICE_MESSAGE: &str =
 pub const SESSION_EXPIRED_MESSAGE: &str = "Spotify session expired. Reconnect your account.";
 pub const PLAYLIST_ITEMS_FORBIDDEN_MESSAGE: &str = "Spotify Developer Mode may restrict reading items from playlists owned by other users. Choose a playlist you own or use a Spotify app with extended access.";
 
-fn error_indicates_failed_refresh(error: &SdkError) -> bool {
+pub(crate) fn error_indicates_failed_refresh(error: &SdkError) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     ["invalid_grant", "http 400", "http 401", "refresh"]
         .iter()
@@ -512,6 +514,30 @@ impl<'a, 'h> SpotifyApi<'a, 'h> {
         Ok(parse_album_detail(raw))
     }
 
+    pub fn album_tracks(
+        &mut self,
+        album_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<Track>, ApiError> {
+        let path = format!(
+            "/v1/albums/{}/tracks?limit={limit}&offset={offset}",
+            percent_encode(album_id)
+        );
+        let raw: RawPaging<Option<RawTrack>> =
+            Self::require_json(self.get_json(&path)?, "album tracks")?;
+        Ok(parse_album_tracks_page(raw, offset, album_id))
+    }
+
+    pub fn playlist_metadata(&mut self, playlist_id: &str) -> Result<Playlist, ApiError> {
+        let path = format!(
+            "/v1/playlists/{}?fields=id,name,uri,images,owner(display_name)",
+            percent_encode(playlist_id)
+        );
+        let raw: RawPlaylist = Self::require_json(self.get_json(&path)?, "playlist metadata")?;
+        Ok(parse_playlist(&raw))
+    }
+
     pub fn playlist_tracks(
         &mut self,
         playlist_id: &str,
@@ -623,7 +649,7 @@ pub fn load_albums_page(
         return Ok(cached);
     }
     let mut api = SpotifyApi::new(host, market);
-    let page = api.saved_albums(offset, 25)?;
+    let page = api.saved_albums(offset, PAGE_SIZE)?;
     drop(api);
     if offset == 0 {
         cache_write(host, CACHE_ALBUMS, &page);
@@ -642,7 +668,7 @@ pub fn load_playlists_page(
         return Ok(cached);
     }
     let mut api = SpotifyApi::new(host, market);
-    let page = api.saved_playlists(offset, 25)?;
+    let page = api.saved_playlists(offset, PAGE_SIZE)?;
     drop(api);
     if offset == 0 {
         cache_write(host, CACHE_PLAYLISTS, &page);
@@ -661,7 +687,7 @@ pub fn load_liked_page(
         return Ok(cached);
     }
     let mut api = SpotifyApi::new(host, market);
-    let page = api.saved_tracks(offset, 25)?;
+    let page = api.saved_tracks(offset, PAGE_SIZE)?;
     drop(api);
     if offset == 0 {
         cache_write(host, CACHE_LIKED, &page);

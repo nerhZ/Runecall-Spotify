@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::util::{
     device_icon_name, escape_markdown, format_count, format_device_rail, format_duration,
-    format_progress_bar, is_spotifast_name, uri_to_web,
+    format_progress_bar, id_from_spotify_uri, is_spotifast_name, uri_to_web,
 };
 
 pub const VIEW_LIBRARY_SEARCH: &str = "library-search";
@@ -61,7 +61,7 @@ impl LibraryTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Search => "Search",
+            Self::Search => "Home",
             Self::Albums => "Saved Albums",
             Self::Playlists => "Playlists",
             Self::Liked => "Liked Songs",
@@ -77,23 +77,134 @@ impl LibraryTab {
         }
     }
 
-    pub fn from_filter_id(value: &str) -> Self {
+    pub fn from_filter_id(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "albums" | "saved-albums" | "saved_albums" => Self::Albums,
-            "playlists" => Self::Playlists,
-            "liked" | "liked-songs" | "liked_songs" => Self::Liked,
-            _ => Self::Search,
+            "search" | "home" => Some(Self::Search),
+            "albums" | "saved-albums" | "saved_albums" => Some(Self::Albums),
+            "playlists" => Some(Self::Playlists),
+            "liked" | "liked-songs" | "liked_songs" => Some(Self::Liked),
+            _ => None,
         }
     }
 
     pub fn from_view_id(view_id: &str) -> Option<Self> {
+        if view_id == VIEW_LIBRARY_SEARCH || view_id.starts_with("library-search-") {
+            return Some(Self::Search);
+        }
         match view_id {
-            VIEW_LIBRARY_SEARCH => Some(Self::Search),
             VIEW_LIBRARY_ALBUMS => Some(Self::Albums),
             VIEW_LIBRARY_PLAYLISTS => Some(Self::Playlists),
             VIEW_LIBRARY_LIKED => Some(Self::Liked),
             _ => None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Tracks,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+impl SearchScope {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Tracks => "tracks",
+            Self::Albums => "albums",
+            Self::Artists => "artists",
+            Self::Playlists => "playlists",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tracks => "Tracks",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+            Self::Playlists => "Playlists",
+        }
+    }
+
+    pub fn view_id(self) -> &'static str {
+        match self {
+            Self::All => "library-search-all",
+            Self::Tracks => "library-search-tracks",
+            Self::Albums => "library-search-albums",
+            Self::Artists => "library-search-artists",
+            Self::Playlists => "library-search-playlists",
+        }
+    }
+
+    pub fn from_filter_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "tracks" | "track" => Some(Self::Tracks),
+            "albums" | "album" => Some(Self::Albums),
+            "artists" | "artist" => Some(Self::Artists),
+            "playlists" | "playlist" => Some(Self::Playlists),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedSearchQuery {
+    pub scope: SearchScope,
+    pub query: String,
+    pub has_prefix: bool,
+}
+
+pub fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedSearchQuery::default();
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let token = parts.next().unwrap_or("").to_ascii_lowercase();
+    let remainder = parts.next().unwrap_or("").trim().to_string();
+    let scope = match token.as_str() {
+        "a" | "album" => Some(SearchScope::Albums),
+        "ar" | "artist" => Some(SearchScope::Artists),
+        "p" | "playlist" => Some(SearchScope::Playlists),
+        "t" | "track" => Some(SearchScope::Tracks),
+        _ => None,
+    };
+    match scope {
+        Some(scope) => ParsedSearchQuery {
+            scope,
+            query: remainder,
+            has_prefix: true,
+        },
+        None => ParsedSearchQuery {
+            scope: SearchScope::All,
+            query: trimmed.to_string(),
+            has_prefix: false,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayingContext {
+    pub kind: String,
+    pub id: String,
+    pub uri: String,
+    pub title: String,
+    pub image_url: Option<String>,
+}
+
+impl PlayingContext {
+    pub fn is_playlist(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("playlist")
+    }
+
+    pub fn is_album(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("album")
     }
 }
 
@@ -107,6 +218,10 @@ pub struct HomeData {
 pub struct LibraryState {
     pub tab: LibraryTab,
     pub query: String,
+    pub search_scope: SearchScope,
+    pub search_effective_query: String,
+    pub search_prefix_scope: Option<SearchScope>,
+    search_scope_override: bool,
     pub showing_detail: bool,
     pub home: Option<HomeData>,
     pub home_error: Option<String>,
@@ -129,9 +244,13 @@ impl Default for LibraryState {
 
 impl LibraryState {
     pub fn fresh(query: &str) -> Self {
-        Self {
+        let mut state = Self {
             tab: LibraryTab::Search,
-            query: query.trim().to_string(),
+            query: String::new(),
+            search_scope: SearchScope::All,
+            search_effective_query: String::new(),
+            search_prefix_scope: None,
+            search_scope_override: false,
             showing_detail: true,
             home: None,
             home_error: None,
@@ -144,7 +263,73 @@ impl LibraryState {
             playlists_error: None,
             liked: None,
             liked_error: None,
+        };
+        state.apply_search_query(query);
+        state
+    }
+
+    pub fn apply_search_query(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.query.clear();
+            self.search_scope = SearchScope::All;
+            self.search_effective_query.clear();
+            self.search_prefix_scope = None;
+            self.search_scope_override = false;
+            return;
         }
+        let previous_token = first_search_token(&self.query);
+        let new_token = first_search_token(trimmed);
+        let parsed = parse_search_query(trimmed);
+        self.query = trimmed.to_string();
+        self.search_effective_query = parsed.query;
+        if parsed.has_prefix {
+            if self.search_scope_override && previous_token == new_token {
+                // Keep the scope the user explicitly chose while they edit the same prefixed query.
+            } else {
+                self.search_scope = parsed.scope;
+                self.search_prefix_scope = Some(parsed.scope);
+                self.search_scope_override = false;
+            }
+        } else {
+            self.search_scope_override = false;
+            if self.search_prefix_scope.take().is_some() {
+                self.search_scope = SearchScope::All;
+            }
+        }
+    }
+
+    pub fn reset_and_apply_search_query(&mut self, raw: &str) {
+        self.search_scope = SearchScope::All;
+        self.search_prefix_scope = None;
+        self.search_scope_override = false;
+        self.search_effective_query.clear();
+        self.apply_search_query(raw);
+    }
+
+    pub fn set_search_scope(&mut self, scope: SearchScope) {
+        let parsed = parse_search_query(&self.query);
+        self.search_scope = scope;
+        self.search_prefix_scope = None;
+        self.search_scope_override = parsed.has_prefix;
+        self.search_effective_query = parsed.query;
+    }
+}
+
+fn first_search_token(raw: &str) -> String {
+    raw.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn library_root_view_id(state: &LibraryState) -> &'static str {
+    match state.tab {
+        LibraryTab::Search if state.query.is_empty() => VIEW_LIBRARY_SEARCH,
+        LibraryTab::Search => state.search_scope.view_id(),
+        LibraryTab::Albums => VIEW_LIBRARY_ALBUMS,
+        LibraryTab::Playlists => VIEW_LIBRARY_PLAYLISTS,
+        LibraryTab::Liked => VIEW_LIBRARY_LIKED,
     }
 }
 
@@ -629,6 +814,93 @@ fn search_track_actions(track: &Track, liked_mode: bool) -> Vec<Action> {
     actions
 }
 
+fn playback_state_badge(playback: Option<&Playback>, playing_text: &str) -> Accessory {
+    let playing = playback.is_some_and(|playback| playback.is_playing);
+    Accessory {
+        text: Some(if playing {
+            playing_text.to_string()
+        } else {
+            "Paused".to_string()
+        }),
+        tag: None,
+        icon: None,
+        tone: if playing { Tone::Success } else { Tone::Muted },
+        tooltip: Some(if playing {
+            "Currently playing".to_string()
+        } else {
+            "Playback is paused".to_string()
+        }),
+    }
+}
+
+fn active_context_badge(playback: Option<&Playback>, context: &PlayingContext) -> Accessory {
+    let playing_text = if context.is_playlist() {
+        "Playing Playlist"
+    } else {
+        "Playing Album"
+    };
+    playback_state_badge(playback, playing_text)
+}
+
+fn is_active_track(track: &Track, playback: Option<&Playback>) -> bool {
+    let Some(item) = playback.and_then(|playback| playback.item.as_ref()) else {
+        return false;
+    };
+    let uri_matches = !item.uri.is_empty() && !track.uri.is_empty() && item.uri == track.uri;
+    let id_matches = !item.id.is_empty() && !track.id.is_empty() && item.id == track.id;
+    uri_matches || id_matches
+}
+
+fn is_active_playlist(
+    playlist: &Playlist,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> bool {
+    if playback.is_none() {
+        return false;
+    }
+    if let Some(context) = playing_context
+        && context.is_playlist()
+        && (context.id == playlist.id || context.uri == playlist.spotify_uri())
+    {
+        return true;
+    }
+    let Some(context_uri) = playback.and_then(|playback| playback.context_uri.as_deref()) else {
+        return false;
+    };
+    context_uri.starts_with("spotify:playlist:")
+        && (context_uri == playlist.spotify_uri()
+            || id_from_spotify_uri(context_uri).as_deref() == Some(playlist.id.as_str()))
+}
+
+fn is_active_album(
+    album: &Album,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> bool {
+    let Some(playback) = playback else {
+        return false;
+    };
+    if let Some(context) = playing_context
+        && context.is_album()
+        && (context.id == album.id || context.uri == album.spotify_uri())
+    {
+        return true;
+    }
+    if let Some(context_uri) = playback.context_uri.as_deref()
+        && context_uri.starts_with("spotify:album:")
+        && (context_uri == album.spotify_uri()
+            || id_from_spotify_uri(context_uri).as_deref() == Some(album.id.as_str()))
+    {
+        return true;
+    }
+    playback
+        .item
+        .as_ref()
+        .and_then(|track| track.album_id.as_deref())
+        == Some(album.id.as_str())
+}
+
 fn album_detail_content(album: &Album) -> DetailContent {
     DetailContent {
         markdown: Some(format!(
@@ -784,6 +1056,108 @@ fn tab_filter(current: LibraryTab) -> FilterDropdown {
             label: tab.label().to_string(),
         })
         .collect(),
+    }
+}
+
+fn search_scope_filter(current: SearchScope) -> FilterDropdown {
+    FilterDropdown {
+        id: "tab".to_string(),
+        placeholder: Some("Search scope".to_string()),
+        value: Some(current.id().to_string()),
+        options: [
+            SearchScope::All,
+            SearchScope::Tracks,
+            SearchScope::Albums,
+            SearchScope::Artists,
+            SearchScope::Playlists,
+        ]
+        .into_iter()
+        .map(|scope| FilterOption {
+            id: scope.id().to_string(),
+            label: scope.label().to_string(),
+        })
+        .collect(),
+    }
+}
+
+fn status_icon(image_url: Option<&str>) -> IconRef {
+    match image_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => IconRef {
+            source: IconSource::Url(url.to_string()),
+            tint: None,
+            rounded: true,
+        },
+        None => IconRef {
+            source: IconSource::Named("music".to_string()),
+            tint: None,
+            rounded: true,
+        },
+    }
+}
+
+fn status_toggle_action(playback: &Playback) -> Action {
+    let (title, icon) = if playback.is_playing {
+        ("Pause", "pause")
+    } else {
+        ("Play", "play")
+    };
+    Action::callback("status-toggle-playback", title, json!({}))
+        .shortcut("Alt+1")
+        .icon(named_icon(icon))
+        .tone(Tone::Accent)
+}
+
+fn status_previous_action() -> Action {
+    Action::callback("status-prev-track", "Previous", json!({}))
+        .shortcut("Alt+2")
+        .icon(named_icon("skip-back"))
+        .tone(Tone::Neutral)
+}
+
+fn status_next_action() -> Action {
+    Action::callback("status-next-track", "Next", json!({}))
+        .shortcut("Alt+3")
+        .icon(named_icon("skip-forward"))
+        .tone(Tone::Neutral)
+}
+
+pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<StatusBar> {
+    let playback = playback?;
+    let track = playback.item.as_ref()?;
+    let artist = track.artist_line();
+    let subtitle = if track.duration_ms > 0 {
+        format!(
+            "{} · {} / {}",
+            artist,
+            format_duration(playback.progress_ms),
+            format_duration(track.duration_ms)
+        )
+    } else {
+        artist
+    };
+    let mut bar = StatusBar::new(track.name.clone())
+        .icon(status_icon(track.image_url.as_deref()))
+        .subtitle(subtitle)
+        .activity(StatusActivity::Equalizer {
+            active: playback.is_playing,
+        })
+        .action(status_toggle_action(playback))
+        .action(status_previous_action())
+        .action(status_next_action());
+    if track.duration_ms > 0 {
+        let progress = (playback.progress_ms as f32 / track.duration_ms as f32).clamp(0.0, 1.0);
+        bar = bar.progress(progress);
+        if playback.is_playing {
+            bar = bar.progress_per_sec(1000.0 / track.duration_ms as f32);
+        }
+    }
+    Some(bar)
+}
+
+pub fn apply_status_bar(frame: RenderFrame, playback: Option<&Playback>) -> RenderFrame {
+    match build_now_playing_status_bar(playback) {
+        Some(bar) => frame.with_status_bar(bar),
+        None => frame.clear_status_bar(),
     }
 }
 
@@ -945,13 +1319,18 @@ pub fn build_setup_guide_view() -> DetailView {
 }
 
 pub fn build_search_loading_view(query: &str, showing_detail: bool) -> ListView {
-    let _ = query;
-    ListView::new(VIEW_LIBRARY_SEARCH, "Spotify")
+    let parsed = parse_search_query(query);
+    let (view_id, filter) = if query.trim().is_empty() {
+        (VIEW_LIBRARY_SEARCH, tab_filter(LibraryTab::Search))
+    } else {
+        (parsed.scope.view_id(), search_scope_filter(parsed.scope))
+    };
+    ListView::new(view_id, "Spotify")
         .placeholder("Search Spotify tracks, albums, artists, playlists...")
         .loading(true)
         .showing_detail(showing_detail)
         .client_filtering(false)
-        .filter(tab_filter(LibraryTab::Search))
+        .filter(filter)
 }
 
 pub fn build_now_playing_loading_view() -> DetailView {
@@ -1035,10 +1414,251 @@ fn list_section(
     })
 }
 
-fn home_now_playing_item(playback: &Playback) -> Option<ListItem> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopResult {
+    Artist(usize),
+    Album(usize),
+}
+
+fn strong_match_score(name: &str, query_lower: &str) -> Option<f32> {
+    let name_lower = name.trim().to_lowercase();
+    if name_lower.is_empty() || query_lower.is_empty() {
+        return None;
+    }
+    if name_lower == query_lower {
+        return Some(1000.0);
+    }
+    let ratio = (query_lower.len() as f32 / name_lower.len() as f32).clamp(0.0, 1.0);
+    if name_lower.starts_with(query_lower) {
+        return Some(800.0 + ratio * 100.0);
+    }
+    if query_lower.starts_with(&name_lower) && name_lower.len() >= 3 {
+        return Some(700.0 + (name_lower.len() as f32 / query_lower.len() as f32) * 50.0);
+    }
+    if query_lower.len() >= 3 && name_lower.contains(query_lower) {
+        return Some(600.0 + ratio * 50.0);
+    }
+    None
+}
+
+fn top_result_for(results: &SearchResults, query: &str) -> Option<TopResult> {
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f32, u8, TopResult)> = None;
+    let mut consider = |name: &str, tie: u8, result: TopResult| {
+        let Some(score) = strong_match_score(name, &query_lower) else {
+            return;
+        };
+        let better = match best {
+            None => true,
+            Some((best_score, best_tie, _)) => {
+                score > best_score + f32::EPSILON
+                    || ((score - best_score).abs() <= f32::EPSILON && tie < best_tie)
+            }
+        };
+        if better {
+            best = Some((score, tie, result));
+        }
+    };
+    for (index, artist) in results.artists.iter().enumerate() {
+        consider(&artist.name, 0, TopResult::Artist(index));
+    }
+    for (index, album) in results.albums.iter().enumerate() {
+        consider(&album.name, 1, TopResult::Album(index));
+    }
+    best.map(|(_, _, result)| result)
+}
+
+fn top_result_accessory() -> Accessory {
+    Accessory {
+        text: None,
+        tag: Some("Top Result".to_string()),
+        icon: None,
+        tone: Tone::Accent,
+        tooltip: Some("Best match for your search".to_string()),
+    }
+}
+
+fn search_album_item(album: &Album, id: String, top_result: bool) -> ListItem {
+    let mut actions = album_actions(album);
+    actions.push(toggle_detail_action());
+    let mut item = ListItem::new(id, album.name.clone())
+        .subtitle(format!(
+            "{} - {} - {}",
+            album.artist_line(),
+            album.type_label(),
+            album.release_year()
+        ))
+        .icon(cover_icon(album.image_url.as_deref(), true))
+        .detail(album_detail_content(album))
+        .actions(panel(actions))
+        .accessory(Accessory {
+            text: Some(album.artist_line()),
+            tag: None,
+            icon: None,
+            tone: Tone::Neutral,
+            tooltip: Some("Artist".to_string()),
+        });
+    if top_result {
+        item = item.accessory(top_result_accessory());
+    }
+    item
+}
+
+fn search_artist_item(artist: &Artist, id: String, top_result: bool) -> ListItem {
+    let subtitle = if artist.genres.is_empty() {
+        "Artist".to_string()
+    } else {
+        artist
+            .genres
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut actions = artist_list_actions(artist);
+    actions.push(toggle_detail_action());
+    let mut item = ListItem::new(id, artist.name.clone())
+        .subtitle(subtitle)
+        .icon(cover_icon(artist.image_url.as_deref(), true))
+        .detail(artist_detail_content(artist))
+        .actions(panel(actions));
+    if top_result {
+        item = item.accessory(top_result_accessory());
+    }
+    if artist.followers > 0 {
+        item = item.accessory(Accessory {
+            text: Some(format!("{} followers", format_count(artist.followers))),
+            tag: None,
+            icon: None,
+            tone: Tone::Muted,
+            tooltip: None,
+        });
+    }
+    item
+}
+
+fn search_playlist_item(playlist: &Playlist, id: String) -> ListItem {
+    let mut actions = playlist_actions(playlist);
+    actions.push(toggle_detail_action());
+    ListItem::new(id, playlist.name.clone())
+        .subtitle(format!(
+            "By {} - {} tracks",
+            playlist.owner_line(),
+            playlist.track_count
+        ))
+        .icon(cover_icon(playlist.image_url.as_deref(), true))
+        .detail(playlist_detail_content(playlist))
+        .actions(panel(actions))
+}
+
+fn playing_context_payload(context: &PlayingContext) -> serde_json::Value {
+    json!({
+        "id": context.id,
+        "title": context.title,
+        "uri": context.uri,
+        "image_url": context.image_url,
+    })
+}
+
+fn open_playing_context_action(context: &PlayingContext) -> Action {
+    let payload = playing_context_payload(context);
+    if context.is_playlist() {
+        Action::callback("open-playlist", "Open Playing Playlist", payload)
+            .icon(named_icon("playlist"))
+    } else {
+        Action::callback("open-album", "Open Playing Album", payload).icon(named_icon("album"))
+    }
+}
+
+fn play_full_context_action(context: &PlayingContext) -> Action {
+    let payload = playing_context_payload(context);
+    if context.is_playlist() {
+        Action::callback("play-playlist", "Play Full Playlist", payload)
+            .icon(named_icon("play"))
+            .tone(Tone::Accent)
+    } else {
+        Action::callback("play-album", "Play Full Album", payload)
+            .icon(named_icon("play"))
+            .tone(Tone::Accent)
+    }
+}
+
+fn home_playing_context_item(playback: &Playback, context: &PlayingContext) -> Option<ListItem> {
+    if playback.item.is_none() || !(context.is_playlist() || context.is_album()) {
+        return None;
+    }
+    let badge = active_context_badge(Some(playback), context);
+    let status_text = badge.text.clone().unwrap_or_else(|| "Paused".to_string());
+    let label = if context.is_playlist() {
+        "Playlist"
+    } else {
+        "Album"
+    };
+    let subtitle = if context.is_playlist() {
+        "Currently playing playlist".to_string()
+    } else {
+        "Currently playing album".to_string()
+    };
+    let web_url =
+        uri_to_web(&context.uri).unwrap_or_else(|| "https://open.spotify.com/".to_string());
+    let actions = vec![
+        open_playing_context_action(context),
+        play_full_context_action(context),
+        switch_device_action(),
+        web_action(web_url),
+    ];
+    let detail = DetailContent {
+        markdown: Some(format!(
+            "### {}\n\nPlaying from this {}. Press Enter to open it.",
+            escape_markdown(&context.title),
+            label.to_lowercase()
+        )),
+        image: Some(cover_icon(context.image_url.as_deref(), true)),
+        metadata: vec![
+            MetadataItem::Label {
+                title: "Type".to_string(),
+                value: label.to_string(),
+                tone: Tone::Accent,
+            },
+            MetadataItem::Label {
+                title: "Status".to_string(),
+                value: status_text,
+                tone: badge.tone,
+            },
+        ],
+    };
+    Some(
+        ListItem::new("home-now-playing-context", context.title.clone())
+            .subtitle(subtitle)
+            .icon(cover_icon(context.image_url.as_deref(), true))
+            .detail(detail)
+            .actions(panel(actions))
+            .accessory(badge),
+    )
+}
+
+fn home_now_playing_item(
+    playback: &Playback,
+    playing_context: Option<&PlayingContext>,
+) -> Option<ListItem> {
     let track = playback.item.as_ref()?;
     let mut actions = vec![toggle_playback_action(playback)];
-    if let Some(album_id) = track.album_id.as_deref().filter(|id| !id.is_empty()) {
+    let mut context_album_id = None;
+    if let Some(context) =
+        playing_context.filter(|context| context.is_playlist() || context.is_album())
+    {
+        actions.push(open_playing_context_action(context));
+        if context.is_album() {
+            context_album_id = Some(context.id.as_str());
+        }
+    }
+    if let Some(album_id) = track.album_id.as_deref().filter(|id| !id.is_empty())
+        && context_album_id != Some(album_id)
+    {
         let album_uri = format!("spotify:album:{album_id}");
         actions.push(open_album_action(
             album_id,
@@ -1080,25 +1700,31 @@ fn home_now_playing_item(playback: &Playback) -> Option<ListItem> {
     if let Some(explicit) = explicit_accessory(track) {
         item = item.accessory(explicit);
     }
-    Some(item.accessory(Accessory {
-        text: Some(if playback.is_playing {
-            "Playing".to_string()
-        } else {
-            "Paused".to_string()
-        }),
-        tag: None,
-        icon: None,
-        tone: if playback.is_playing {
-            Tone::Success
-        } else {
-            Tone::Muted
-        },
-        tooltip: Some(format!("Active device: {device_name}")),
-    }))
+    Some(item.accessory(playback_state_badge(Some(playback), "Playing")))
 }
 
-pub fn build_search_view(state: &LibraryState, playback: Option<&Playback>) -> ListView {
-    let query = state.query.trim();
+fn search_results_empty_state(
+    state: &LibraryState,
+    title: String,
+    description: String,
+) -> EmptyState {
+    let (title, description) = if let Some(error) = state.search_error.as_deref() {
+        ("Could not search Spotify".to_string(), error.to_string())
+    } else {
+        (title, description)
+    };
+    EmptyState {
+        title,
+        description: Some(description),
+        icon: Some(named_icon("music")),
+    }
+}
+
+fn build_search_home_view(
+    state: &LibraryState,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> ListView {
     let mut view = ListView::new(VIEW_LIBRARY_SEARCH, "Spotify")
         .placeholder("Search Spotify tracks, albums, artists, playlists...")
         .client_filtering(false)
@@ -1106,204 +1732,77 @@ pub fn build_search_view(state: &LibraryState, playback: Option<&Playback>) -> L
         .filter(tab_filter(LibraryTab::Search));
     let mut sections: Vec<ListSection> = Vec::new();
 
-    if query.is_empty() {
-        if let Some(item) = playback.and_then(home_now_playing_item) {
-            let subtitle = playback
-                .and_then(|playback| playback.device.as_ref())
-                .map(|device| format!("Active device: {}", format_device_rail(device)));
-            if let Some(section) = list_section(Some("Now Playing"), subtitle, vec![item]) {
-                sections.push(section);
-            }
+    let mut now_playing_items = Vec::new();
+    if let Some(playback) = playback {
+        if let Some(context) = playing_context
+            && let Some(item) = home_playing_context_item(playback, context)
+        {
+            now_playing_items.push(item);
         }
-        if let Some(home) = state.home.as_ref() {
-            let recent_items: Vec<ListItem> = home
-                .recently_played
-                .iter()
-                .enumerate()
-                .map(|(index, track)| {
-                    track_item(
-                        format!("recent-{index}"),
-                        track,
-                        None,
-                        search_track_actions(track, false),
-                    )
-                })
-                .collect();
-            if let Some(section) = list_section(
-                Some("Recently Played"),
-                Some("Your latest listening history".to_string()),
-                recent_items,
-            ) {
-                sections.push(section);
-            }
-            let top_items: Vec<ListItem> = home
-                .top_tracks
-                .iter()
-                .enumerate()
-                .map(|(index, track)| {
-                    track_item(
-                        format!("top-{index}"),
-                        track,
-                        None,
-                        search_track_actions(track, false),
-                    )
-                })
-                .collect();
-            if let Some(section) = list_section(
-                Some("Top Tracks"),
-                Some("Your most played tracks this month".to_string()),
-                top_items,
-            ) {
-                sections.push(section);
-            }
+        if let Some(item) = home_now_playing_item(playback, playing_context) {
+            now_playing_items.push(item);
         }
-        if sections.is_empty() {
-            let (title, description) = if let Some(error) = state.home_error.as_deref() {
-                ("Could not load Spotify".to_string(), error.to_string())
-            } else {
-                (
-                    "Search Spotify".to_string(),
-                    "Search for tracks, albums, artists, or playlists. Your recently played and top tracks will appear here."
-                        .to_string(),
-                )
-            };
-            view = view.empty_state(EmptyState {
-                title,
-                description: Some(description),
-                icon: Some(named_icon("music")),
-            });
-        }
-    } else if let Some(results) = state.search.as_ref() {
-        let track_items: Vec<ListItem> = results
-            .tracks
+    }
+    let now_playing_subtitle = playback
+        .and_then(|playback| playback.device.as_ref())
+        .map(|device| format!("Active device: {}", format_device_rail(device)));
+    if let Some(section) =
+        list_section(Some("Now Playing"), now_playing_subtitle, now_playing_items)
+    {
+        sections.push(section);
+    }
+
+    if let Some(home) = state.home.as_ref() {
+        let recent_items: Vec<ListItem> = home
+            .recently_played
             .iter()
             .enumerate()
             .map(|(index, track)| {
                 track_item(
-                    format!("search-track-{index}"),
+                    format!("recent-{index}"),
                     track,
                     None,
                     search_track_actions(track, false),
                 )
             })
             .collect();
-        if let Some(section) = list_section(Some("Tracks"), None, track_items) {
+        if let Some(section) = list_section(
+            Some("Recently Played"),
+            Some("Your latest listening history".to_string()),
+            recent_items,
+        ) {
             sections.push(section);
         }
-
-        let album_items: Vec<ListItem> = results
-            .albums
+        let top_items: Vec<ListItem> = home
+            .top_tracks
             .iter()
             .enumerate()
-            .map(|(index, album)| {
-                let mut actions = album_actions(album);
-                actions.push(toggle_detail_action());
-                ListItem::new(format!("search-album-{index}"), album.name.clone())
-                    .subtitle(format!(
-                        "{} - {} - {}",
-                        album.artist_line(),
-                        album.type_label(),
-                        album.release_year()
-                    ))
-                    .icon(cover_icon(album.image_url.as_deref(), true))
-                    .detail(album_detail_content(album))
-                    .actions(panel(actions))
-                    .accessory(Accessory {
-                        text: Some(album.artist_line()),
-                        tag: None,
-                        icon: None,
-                        tone: Tone::Neutral,
-                        tooltip: Some("Artist".to_string()),
-                    })
-            })
-            .collect();
-        if let Some(section) = list_section(Some("Albums"), None, album_items) {
-            sections.push(section);
-        }
-
-        let artist_items: Vec<ListItem> = results
-            .artists
-            .iter()
-            .enumerate()
-            .map(|(index, artist)| {
-                let subtitle = if artist.genres.is_empty() {
-                    "Artist".to_string()
-                } else {
-                    artist
-                        .genres
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let mut actions = artist_list_actions(artist);
-                actions.push(toggle_detail_action());
-                let mut item = ListItem::new(format!("search-artist-{index}"), artist.name.clone())
-                    .subtitle(subtitle)
-                    .icon(cover_icon(artist.image_url.as_deref(), true))
-                    .detail(artist_detail_content(artist))
-                    .actions(panel(actions));
-                if artist.followers > 0 {
-                    item = item.accessory(Accessory {
-                        text: Some(format!("{} followers", format_count(artist.followers))),
-                        tag: None,
-                        icon: None,
-                        tone: Tone::Muted,
-                        tooltip: None,
-                    });
-                }
-                item
-            })
-            .collect();
-        if let Some(section) = list_section(Some("Artists"), None, artist_items) {
-            sections.push(section);
-        }
-
-        let playlist_items: Vec<ListItem> = results
-            .playlists
-            .iter()
-            .enumerate()
-            .map(|(index, playlist)| {
-                let mut actions = playlist_actions(playlist);
-                actions.push(toggle_detail_action());
-                ListItem::new(format!("search-playlist-{index}"), playlist.name.clone())
-                    .subtitle(format!(
-                        "By {} - {} tracks",
-                        playlist.owner_line(),
-                        playlist.track_count
-                    ))
-                    .icon(cover_icon(playlist.image_url.as_deref(), true))
-                    .detail(playlist_detail_content(playlist))
-                    .actions(panel(actions))
-            })
-            .collect();
-        if let Some(section) = list_section(Some("Playlists"), None, playlist_items) {
-            sections.push(section);
-        }
-
-        if sections.is_empty() {
-            let (title, description) = if let Some(error) = state.search_error.as_deref() {
-                ("Could not search Spotify".to_string(), error.to_string())
-            } else {
-                (
-                    format!("No results for \"{query}\""),
-                    "Try a different track, album, artist, or playlist name.".to_string(),
+            .map(|(index, track)| {
+                track_item(
+                    format!("top-{index}"),
+                    track,
+                    None,
+                    search_track_actions(track, false),
                 )
-            };
-            view = view.empty_state(EmptyState {
-                title,
-                description: Some(description),
-                icon: Some(named_icon("music")),
-            });
+            })
+            .collect();
+        if let Some(section) = list_section(
+            Some("Top Tracks"),
+            Some("Your most played tracks this month".to_string()),
+            top_items,
+        ) {
+            sections.push(section);
         }
-    } else {
-        let (title, description) = if let Some(error) = state.search_error.as_deref() {
-            ("Could not search Spotify".to_string(), error.to_string())
+    }
+
+    if sections.is_empty() {
+        let (title, description) = if let Some(error) = state.home_error.as_deref() {
+            ("Could not load Spotify".to_string(), error.to_string())
         } else {
             (
-                format!("No results for \"{query}\""),
-                "Try a different track, album, artist, or playlist name.".to_string(),
+                "Search Spotify".to_string(),
+                "Search for tracks, albums, artists, or playlists. Your recently played and top tracks will appear here."
+                    .to_string(),
             )
         };
         view = view.empty_state(EmptyState {
@@ -1312,11 +1811,311 @@ pub fn build_search_view(state: &LibraryState, playback: Option<&Playback>) -> L
             icon: Some(named_icon("music")),
         });
     }
-
     for section in sections {
         view = view.section(section);
     }
     view
+}
+
+fn build_search_prefix_prompt_view(state: &LibraryState) -> ListView {
+    let (title, description, icon) = match state.search_scope {
+        SearchScope::Albums => (
+            "Keep typing to search albums...".to_string(),
+            "Type an album name after `a` or `album`. Press Tab to switch scope.".to_string(),
+            "album",
+        ),
+        SearchScope::Artists => (
+            "Keep typing to search artists...".to_string(),
+            "Type an artist name after `ar` or `artist`. Press Tab to switch scope.".to_string(),
+            "artist",
+        ),
+        SearchScope::Playlists => (
+            "Keep typing to search playlists...".to_string(),
+            "Type a playlist name after `p` or `playlist`. Press Tab to switch scope.".to_string(),
+            "playlist",
+        ),
+        SearchScope::Tracks => (
+            "Keep typing to search tracks...".to_string(),
+            "Type a track name after `t` or `track`. Press Tab to switch scope.".to_string(),
+            "music",
+        ),
+        SearchScope::All => (
+            "Keep typing to search...".to_string(),
+            "Enter a track, album, artist, or playlist name.".to_string(),
+            "music",
+        ),
+    };
+    ListView::new(state.search_scope.view_id(), "Spotify")
+        .placeholder("Search Spotify tracks, albums, artists, playlists...")
+        .client_filtering(false)
+        .showing_detail(state.showing_detail)
+        .filter(search_scope_filter(state.search_scope))
+        .empty_state(EmptyState {
+            title,
+            description: Some(description),
+            icon: Some(named_icon(icon)),
+        })
+}
+
+fn build_search_albums_grid(state: &LibraryState) -> GridView {
+    let mut view = GridView::new(SearchScope::Albums.view_id(), "Spotify")
+        .placeholder("Search Spotify albums...")
+        .columns(5)
+        .aspect(GridAspect::Square)
+        .fit(ImageFit::Cover)
+        .client_filtering(false)
+        .filter(search_scope_filter(SearchScope::Albums));
+    let results = state.search.as_ref();
+    let Some(albums) = results
+        .map(|results| results.albums.as_slice())
+        .filter(|albums| !albums.is_empty())
+    else {
+        return view.empty_state(search_results_empty_state(
+            state,
+            format!("No albums found for \"{}\"", state.search_effective_query),
+            "Try another album name or press Tab to switch scope.".to_string(),
+        ));
+    };
+    for (index, album) in albums.iter().enumerate() {
+        let item = GridItem::new(
+            format!("search-album-{index}"),
+            album.name.clone(),
+            cover_icon(album.image_url.as_deref(), true),
+        )
+        .subtitle(album.artist_line())
+        .badge(Accessory {
+            text: Some(album.release_year()),
+            tag: None,
+            icon: None,
+            tone: Tone::Muted,
+            tooltip: Some(format!("{} - {}", album.type_label(), album.release_year())),
+        })
+        .detail(album_detail_content(album))
+        .actions(panel(album_actions(album)));
+        view = view.item(item);
+    }
+    view
+}
+
+fn build_search_playlists_grid(state: &LibraryState) -> GridView {
+    let mut view = GridView::new(SearchScope::Playlists.view_id(), "Spotify")
+        .placeholder("Search Spotify playlists...")
+        .columns(5)
+        .aspect(GridAspect::Square)
+        .fit(ImageFit::Cover)
+        .client_filtering(false)
+        .filter(search_scope_filter(SearchScope::Playlists));
+    let results = state.search.as_ref();
+    let Some(playlists) = results
+        .map(|results| results.playlists.as_slice())
+        .filter(|playlists| !playlists.is_empty())
+    else {
+        return view.empty_state(search_results_empty_state(
+            state,
+            format!(
+                "No playlists found for \"{}\"",
+                state.search_effective_query
+            ),
+            "Try another playlist name or press Tab to switch scope.".to_string(),
+        ));
+    };
+    for (index, playlist) in playlists.iter().enumerate() {
+        let item = GridItem::new(
+            format!("search-playlist-{index}"),
+            playlist.name.clone(),
+            cover_icon(playlist.image_url.as_deref(), true),
+        )
+        .subtitle(format!("By {}", playlist.owner_line()))
+        .badge(Accessory {
+            text: Some(format!("{} tracks", playlist.track_count)),
+            tag: None,
+            icon: None,
+            tone: Tone::Muted,
+            tooltip: Some(format!("Owned by {}", playlist.owner_line())),
+        })
+        .detail(playlist_detail_content(playlist))
+        .actions(panel(playlist_actions(playlist)));
+        view = view.item(item);
+    }
+    view
+}
+
+fn build_search_results_list_view(state: &LibraryState, _playback: Option<&Playback>) -> ListView {
+    let scope = state.search_scope;
+    let query = state.search_effective_query.as_str();
+    let mut view = ListView::new(scope.view_id(), "Spotify")
+        .placeholder("Search Spotify tracks, albums, artists, playlists...")
+        .client_filtering(false)
+        .showing_detail(state.showing_detail)
+        .filter(search_scope_filter(scope));
+    let Some(results) = state.search.as_ref() else {
+        let (title, description) = match scope {
+            SearchScope::Tracks => (
+                format!("No tracks found for \"{query}\""),
+                "Try another track name or press Tab to switch scope.".to_string(),
+            ),
+            SearchScope::Artists => (
+                format!("No artists found for \"{query}\""),
+                "Try another artist name or press Tab to switch scope.".to_string(),
+            ),
+            _ => (
+                format!("No results for \"{query}\""),
+                "Try a different search or press Tab to switch scope.".to_string(),
+            ),
+        };
+        return view.empty_state(search_results_empty_state(state, title, description));
+    };
+    let mut sections = Vec::new();
+    match scope {
+        SearchScope::All => {
+            let top_result = top_result_for(results, query);
+            if let Some(top_result) = top_result {
+                let item = match top_result {
+                    TopResult::Artist(index) => search_artist_item(
+                        &results.artists[index],
+                        "search-top-result".to_string(),
+                        true,
+                    ),
+                    TopResult::Album(index) => search_album_item(
+                        &results.albums[index],
+                        "search-top-result".to_string(),
+                        true,
+                    ),
+                };
+                sections.push(ListSection {
+                    title: Some("Top Result".to_string()),
+                    subtitle: None,
+                    items: vec![item],
+                });
+            }
+            let track_items: Vec<ListItem> = results
+                .tracks
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(index, track)| {
+                    track_item(
+                        format!("search-track-{index}"),
+                        track,
+                        None,
+                        search_track_actions(track, false),
+                    )
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Tracks"), None, track_items) {
+                sections.push(section);
+            }
+            let album_items: Vec<ListItem> = results
+                .albums
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| top_result != Some(TopResult::Album(*index)))
+                .take(3)
+                .map(|(index, album)| {
+                    search_album_item(album, format!("search-album-{index}"), false)
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Albums"), None, album_items) {
+                sections.push(section);
+            }
+            let artist_items: Vec<ListItem> = results
+                .artists
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| top_result != Some(TopResult::Artist(*index)))
+                .take(3)
+                .map(|(index, artist)| {
+                    search_artist_item(artist, format!("search-artist-{index}"), false)
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Artists"), None, artist_items) {
+                sections.push(section);
+            }
+            let playlist_items: Vec<ListItem> = results
+                .playlists
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(index, playlist)| {
+                    search_playlist_item(playlist, format!("search-playlist-{index}"))
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Playlists"), None, playlist_items) {
+                sections.push(section);
+            }
+        }
+        SearchScope::Tracks => {
+            let track_items: Vec<ListItem> = results
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| {
+                    track_item(
+                        format!("search-track-{index}"),
+                        track,
+                        None,
+                        search_track_actions(track, false),
+                    )
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Tracks"), None, track_items) {
+                sections.push(section);
+            }
+        }
+        SearchScope::Artists => {
+            let artist_items: Vec<ListItem> = results
+                .artists
+                .iter()
+                .enumerate()
+                .map(|(index, artist)| {
+                    search_artist_item(artist, format!("search-artist-{index}"), false)
+                })
+                .collect();
+            if let Some(section) = list_section(Some("Artists"), None, artist_items) {
+                sections.push(section);
+            }
+        }
+        SearchScope::Albums | SearchScope::Playlists => {}
+    }
+    if sections.is_empty() {
+        let (title, description) = match scope {
+            SearchScope::Tracks => (
+                format!("No tracks found for \"{query}\""),
+                "Try another track name or press Tab to switch scope.".to_string(),
+            ),
+            SearchScope::Artists => (
+                format!("No artists found for \"{query}\""),
+                "Try another artist name or press Tab to switch scope.".to_string(),
+            ),
+            _ => (
+                format!("No results for \"{query}\""),
+                "Try a different search or press Tab to switch scope.".to_string(),
+            ),
+        };
+        view = view.empty_state(search_results_empty_state(state, title, description));
+    }
+    for section in sections {
+        view = view.section(section);
+    }
+    view
+}
+
+pub fn build_search_view(
+    state: &LibraryState,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> View {
+    if state.query.is_empty() {
+        return View::List(build_search_home_view(state, playback, playing_context));
+    }
+    if state.search_effective_query.is_empty() {
+        return View::List(build_search_prefix_prompt_view(state));
+    }
+    match state.search_scope {
+        SearchScope::Albums => View::Grid(build_search_albums_grid(state)),
+        SearchScope::Playlists => View::Grid(build_search_playlists_grid(state)),
+        _ => View::List(build_search_results_list_view(state, playback)),
+    }
 }
 
 fn empty_or_error_state(
@@ -1339,7 +2138,19 @@ fn empty_or_error_state(
     }
 }
 
-pub fn build_albums_view(page: Option<&Page<Album>>, error: Option<&str>) -> GridView {
+fn active_first_order(item_count: usize, active_index: Option<usize>) -> Vec<usize> {
+    active_index
+        .into_iter()
+        .chain((0..item_count).filter(|index| Some(*index) != active_index))
+        .collect()
+}
+
+pub fn build_albums_view(
+    page: Option<&Page<Album>>,
+    error: Option<&str>,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> GridView {
     let mut view = GridView::new(VIEW_LIBRARY_ALBUMS, "Saved Albums")
         .placeholder("Filter saved albums...")
         .columns(5)
@@ -1356,20 +2167,33 @@ pub fn build_albums_view(page: Option<&Page<Album>>, error: Option<&str>) -> Gri
         ));
     };
     view = view.pagination(page.has_more(), page.next_cursor());
-    for (index, album) in page.items.iter().enumerate() {
+    let active_index = page
+        .items
+        .iter()
+        .position(|album| is_active_album(album, playback, playing_context));
+    for (display_index, original_index) in active_first_order(page.items.len(), active_index)
+        .into_iter()
+        .enumerate()
+    {
+        let album = &page.items[original_index];
+        let badge = if is_active_album(album, playback, playing_context) {
+            playback_state_badge(playback, "Playing")
+        } else {
+            Accessory {
+                text: Some(album.release_year()),
+                tag: None,
+                icon: None,
+                tone: Tone::Muted,
+                tooltip: Some(format!("{} - {}", album.type_label(), album.release_year())),
+            }
+        };
         let item = GridItem::new(
-            format!("album-grid-{index}"),
+            format!("album-grid-{display_index}"),
             album.name.clone(),
             cover_icon(album.image_url.as_deref(), true),
         )
         .subtitle(album.artist_line())
-        .badge(Accessory {
-            text: Some(album.release_year()),
-            tag: None,
-            icon: None,
-            tone: Tone::Muted,
-            tooltip: Some(format!("{} - {}", album.type_label(), album.release_year())),
-        })
+        .badge(badge)
         .detail(album_detail_content(album))
         .actions(panel(album_actions(album)));
         view = view.item(item);
@@ -1377,7 +2201,12 @@ pub fn build_albums_view(page: Option<&Page<Album>>, error: Option<&str>) -> Gri
     view
 }
 
-pub fn build_playlists_view(page: Option<&Page<Playlist>>, error: Option<&str>) -> GridView {
+pub fn build_playlists_view(
+    page: Option<&Page<Playlist>>,
+    error: Option<&str>,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> GridView {
     let mut view = GridView::new(VIEW_LIBRARY_PLAYLISTS, "Playlists")
         .placeholder("Filter playlists...")
         .columns(5)
@@ -1394,20 +2223,33 @@ pub fn build_playlists_view(page: Option<&Page<Playlist>>, error: Option<&str>) 
         ));
     };
     view = view.pagination(page.has_more(), page.next_cursor());
-    for (index, playlist) in page.items.iter().enumerate() {
+    let active_index = page
+        .items
+        .iter()
+        .position(|playlist| is_active_playlist(playlist, playback, playing_context));
+    for (display_index, original_index) in active_first_order(page.items.len(), active_index)
+        .into_iter()
+        .enumerate()
+    {
+        let playlist = &page.items[original_index];
+        let badge = if is_active_playlist(playlist, playback, playing_context) {
+            playback_state_badge(playback, "Playing")
+        } else {
+            Accessory {
+                text: Some(format!("{} tracks", playlist.track_count)),
+                tag: None,
+                icon: None,
+                tone: Tone::Muted,
+                tooltip: Some(format!("Owned by {}", playlist.owner_line())),
+            }
+        };
         let item = GridItem::new(
-            format!("playlist-grid-{index}"),
+            format!("playlist-grid-{display_index}"),
             playlist.name.clone(),
             cover_icon(playlist.image_url.as_deref(), true),
         )
         .subtitle(format!("By {}", playlist.owner_line()))
-        .badge(Accessory {
-            text: Some(format!("{} tracks", playlist.track_count)),
-            tag: None,
-            icon: None,
-            tone: Tone::Muted,
-            tooltip: Some(format!("Owned by {}", playlist.owner_line())),
-        })
+        .badge(badge)
         .detail(playlist_detail_content(playlist))
         .actions(panel(playlist_actions(playlist)));
         view = view.item(item);
@@ -1445,16 +2287,24 @@ pub fn build_liked_view(
     view
 }
 
-pub fn build_library_view(state: &LibraryState, playback: Option<&Playback>) -> View {
+pub fn build_library_view(
+    state: &LibraryState,
+    playback: Option<&Playback>,
+    playing_context: Option<&PlayingContext>,
+) -> View {
     match state.tab {
-        LibraryTab::Search => View::List(build_search_view(state, playback)),
+        LibraryTab::Search => build_search_view(state, playback, playing_context),
         LibraryTab::Albums => View::Grid(build_albums_view(
             state.albums.as_ref(),
             state.albums_error.as_deref(),
+            playback,
+            playing_context,
         )),
         LibraryTab::Playlists => View::Grid(build_playlists_view(
             state.playlists.as_ref(),
             state.playlists_error.as_deref(),
+            playback,
+            playing_context,
         )),
         LibraryTab::Liked => View::List(build_liked_view(
             state.liked.as_ref(),
@@ -1868,13 +2718,17 @@ pub fn build_devices_view(
     view
 }
 
-pub fn build_album_tracks_view(detail: &AlbumDetail) -> ListView {
+pub fn build_album_tracks_view(detail: &AlbumDetail, playback: Option<&Playback>) -> ListView {
     let album = &detail.album;
     let view_id = album_view_id(&album.id);
     let mut view = ListView::new(view_id.clone(), album.name.clone())
         .placeholder("Filter tracks...")
         .client_filtering(true)
-        .showing_detail(true);
+        .showing_detail(true)
+        .pagination(
+            detail.next_offset.is_some(),
+            detail.next_offset.map(|offset| offset.to_string()),
+        );
 
     let album_uri = album.spotify_uri();
     let album_extra_actions = [
@@ -1895,12 +2749,16 @@ pub fn build_album_tracks_view(detail: &AlbumDetail) -> ListView {
         };
         let mut actions = context_track_actions(track, &album_uri, index, false);
         actions.extend(album_extra_actions.iter().cloned());
-        items.push(track_item(
+        let mut item = track_item(
             format!("{view_id}-track-{index}"),
             track,
             Some(number),
             actions,
-        ));
+        );
+        if is_active_track(track, playback) {
+            item = item.accessory(playback_state_badge(playback, "Playing"));
+        }
+        items.push(item);
     }
 
     if let Some(section) = list_section(
@@ -2077,6 +2935,7 @@ pub fn build_album_detail_view(detail: &AlbumDetail) -> DetailView {
         .actions(panel(actions))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_playlist_view(
     playlist_id: &str,
     title: &str,
@@ -2085,6 +2944,7 @@ pub fn build_playlist_view(
     tracks: &[Track],
     has_more: bool,
     next_offset: Option<usize>,
+    playback: Option<&Playback>,
 ) -> ListView {
     let view_id = playlist_view_id(playlist_id);
     let playlist_uri = if uri.trim().is_empty() {
@@ -2116,12 +2976,16 @@ pub fn build_playlist_view(
     for (index, track) in tracks.iter().enumerate() {
         let mut actions = context_track_actions(track, &playlist_uri, index, true);
         actions.push(play_full_action.clone());
-        items.push(track_item(
+        let mut item = track_item(
             format!("{view_id}-track-{index}"),
             track,
             Some(index as u32 + 1),
             actions,
-        ));
+        );
+        if is_active_track(track, playback) {
+            item = item.accessory(playback_state_badge(playback, "Playing"));
+        }
+        items.push(item);
     }
     if let Some(section) = list_section(None, Some(format!("{} tracks", tracks.len())), items) {
         view = view.section(section);
