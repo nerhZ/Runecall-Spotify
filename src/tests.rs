@@ -5077,6 +5077,106 @@ fn previous_track_falls_back_to_played_history_on_restriction_violated() {
     assert_eq!(body["uris"], json!(["spotify:track:t-a"]));
 }
 
+#[test]
+fn previous_track_auto_retries_after_first_press_error_and_succeeds() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 40_000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "id": "t-cur",
+                "name": "Current Song",
+                "uri": "spotify:track:t-cur",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Band" }],
+                "type": "track"
+            },
+            "context": { "type": "playlist", "uri": "spotify:playlist:p-1" }
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/p-1?fields=id,name,uri,images,owner(display_name)",
+        json!({ "id": "p-1", "name": "Roadtrip", "uri": "spotify:playlist:p-1", "images": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        json!({
+            "devices": [{
+                "id": "soloist-id",
+                "name": "Spotifast Soloist",
+                "type": "Speaker",
+                "is_active": true,
+                "is_restricted": false,
+                "volume_percent": 50
+            }]
+        }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player", 204);
+    fake.respond_error_path(
+        "POST",
+        "/v1/me/player/previous",
+        500,
+        "SERVER_ERROR",
+        "Server error.",
+    );
+    fake.respond_status_path("POST", "/v1/me/player/previous", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    // After the retry succeeds, GET /v1/me/player reports the previous track.
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 0,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "id": "t-prev",
+                "name": "Previous Song",
+                "uri": "spotify:track:t-prev",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Band" }],
+                "type": "track"
+            },
+            "context": { "type": "playlist", "uri": "spotify:playlist:p-1" }
+        }),
+    );
+    harness.fake.http_requests.clear();
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-prev-track",
+        json!({}),
+    );
+    assert_eq!(frame.toast.as_ref().unwrap().title, "Previous Track");
+    match frame.status_bar.as_ref().expect("updated status bar") {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.title, "Previous Song"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+}
+
 trait GridViewTestExt {
     fn items_len_for_test(&self) -> usize;
 }

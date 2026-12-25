@@ -2077,9 +2077,23 @@ impl SpotifyPlugin {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
 
-        let result = {
+        let first_result = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
             connect::previous_track_with_recovery(&mut spotify, &preferred)
+        };
+        let result = match first_result {
+            Err(first_error)
+                if !first_error.is_unauthorized()
+                    && !matches!(first_error.kind, ApiErrorKind::RateLimited { .. }) =>
+            {
+                // On Spotifast / Spotify Connect, the first `previous` call can return an error
+                // while still rewinding to 0:00, making the second call step back cleanly.
+                #[cfg(not(test))]
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                connect::previous_track_with_recovery(&mut spotify, &preferred)
+            }
+            other => other,
         };
         match result {
             Ok(outcome) => {
