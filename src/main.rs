@@ -2282,6 +2282,82 @@ impl SpotifyPlugin {
         }
     }
 
+    fn handle_seek_relative(&mut self, host: &mut HostClient<'_>, delta_ms: i64) -> RenderFrame {
+        let preferred = self.config.preferred_device.clone();
+        let market = self.config.market.clone();
+        let fresh = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            spotify.get_player()
+        };
+        if let Ok(Some(playback)) = fresh {
+            self.playback = Some(playback);
+        }
+        let current_progress = self.playback.as_ref().map(|p| p.progress_ms).unwrap_or(0);
+        let duration_ms = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .map(|t| t.duration_ms)
+            .unwrap_or(0);
+        let target_i64 = (current_progress as i64).saturating_add(delta_ms);
+        let target_ms = if duration_ms > 0 {
+            target_i64.clamp(0, duration_ms as i64) as u64
+        } else {
+            target_i64.max(0) as u64
+        };
+        let result = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            connect::seek_with_recovery(&mut spotify, target_ms, &preferred)
+        };
+        match result {
+            Ok(_) => {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.progress_ms = target_ms;
+                }
+                let title = if delta_ms < 0 {
+                    "Rewound 15s"
+                } else {
+                    "Skipped +15s"
+                };
+                self.finish_playback_action_without_refetch(
+                    host,
+                    success_toast(title, util::format_duration(target_ms)),
+                )
+            }
+            Err(error) => self.action_error_frame(host, &error),
+        }
+    }
+
+    fn handle_adjust_volume(&mut self, host: &mut HostClient<'_>, delta: i32) -> RenderFrame {
+        let preferred = self.config.preferred_device.clone();
+        let market = self.config.market.clone();
+        let current_vol = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.device.as_ref())
+            .and_then(|d| d.volume_percent)
+            .unwrap_or(50);
+        let next_vol = (current_vol as i32 + delta).clamp(0, 100) as u32;
+        let result = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            connect::volume_with_recovery(&mut spotify, next_vol, &preferred)
+        };
+        match result {
+            Ok(_) => {
+                if let Some(playback) = self.playback.as_mut()
+                    && let Some(device) = playback.device.as_mut()
+                {
+                    device.volume_percent = Some(next_vol);
+                }
+                self.finish_playback_action_without_refetch(
+                    host,
+                    success_toast("Volume", format!("{next_vol}%")),
+                )
+            }
+            Err(error) => self.action_error_frame(host, &error),
+        }
+    }
+
     fn handle_toggle_playback(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
@@ -3281,6 +3357,10 @@ impl Plugin for SpotifyPlugin {
             }
             "status-next-track" | "next-track" => self.handle_next_track(host),
             "status-prev-track" | "prev-track" => self.handle_previous_track(host),
+            "status-seek-back" => self.handle_seek_relative(host, -15_000),
+            "status-seek-forward" => self.handle_seek_relative(host, 15_000),
+            "status-vol-down" => self.handle_adjust_volume(host, -10),
+            "status-vol-up" => self.handle_adjust_volume(host, 10),
             "toggle-like" => self.handle_toggle_like(host, payload),
             "remove-liked" => self.handle_remove_liked(host, payload),
             "open-album" => self.handle_open_album(host, payload),

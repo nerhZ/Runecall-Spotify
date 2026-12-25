@@ -1121,6 +1121,50 @@ fn status_next_action() -> Action {
         .tone(Tone::Neutral)
 }
 
+fn status_seek_back_action() -> Action {
+    Action::callback(
+        "status-seek-back",
+        "-15s",
+        json!({ "op": "seek_relative", "delta_ms": -15_000 }),
+    )
+    .shortcut("Alt+Left")
+    .icon(named_icon("rewind-15"))
+    .tone(Tone::Neutral)
+}
+
+fn status_seek_forward_action() -> Action {
+    Action::callback(
+        "status-seek-forward",
+        "+15s",
+        json!({ "op": "seek_relative", "delta_ms": 15_000 }),
+    )
+    .shortcut("Alt+Right")
+    .icon(named_icon("forward-15"))
+    .tone(Tone::Neutral)
+}
+
+fn status_volume_down_action() -> Action {
+    Action::callback(
+        "status-vol-down",
+        "Vol -",
+        json!({ "op": "adjust_volume", "delta": -10 }),
+    )
+    .shortcut("Alt+-")
+    .icon(named_icon("volume-down"))
+    .tone(Tone::Neutral)
+}
+
+fn status_volume_up_action() -> Action {
+    Action::callback(
+        "status-vol-up",
+        "Vol +",
+        json!({ "op": "adjust_volume", "delta": 10 }),
+    )
+    .shortcut("Alt+=")
+    .icon(named_icon("volume-up"))
+    .tone(Tone::Neutral)
+}
+
 pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<StatusBar> {
     let playback = playback?;
     let track = playback.item.as_ref()?;
@@ -1133,7 +1177,11 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
         })
         .action(status_toggle_action(playback))
         .action(status_previous_action())
-        .action(status_next_action());
+        .action(status_next_action())
+        .action(status_seek_back_action())
+        .action(status_seek_forward_action())
+        .action(status_volume_down_action())
+        .action(status_volume_up_action());
     if track.duration_ms > 0 {
         let progress = (playback.progress_ms as f32 / track.duration_ms as f32).clamp(0.0, 1.0);
         bar = bar

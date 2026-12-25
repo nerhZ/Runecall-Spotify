@@ -17,6 +17,7 @@ title = "Spotify"
 subtitle = "Search, browse, and control Spotify and Spotifast"
 mode = "view"
 keyword = "sp"
+default_hotkey = "Alt+S"
 keywords = ["spotify", "spotifast", "soloist", "music", "tracks", "albums", "playlists"]
 placeholder = "Search Spotify tracks, albums, artists, playlists..."
 

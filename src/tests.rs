@@ -3596,7 +3596,7 @@ fn status_bar_builds_playing_paused_and_none_states() {
         bar.activity,
         Some(StatusActivity::Equalizer { active: true })
     );
-    assert_eq!(bar.actions.len(), 3);
+    assert_eq!(bar.actions.len(), 7);
 
     let toggle = &bar.actions[0];
     assert_eq!(toggle.id, "status-toggle-playback");
@@ -3700,7 +3700,7 @@ fn status_bar_actions_route_and_refresh_status() {
         panic!("home frame should set the status bar");
     };
     assert_eq!(home_bar.title, "Midnight City");
-    assert_eq!(home_bar.actions.len(), 3);
+    assert_eq!(home_bar.actions.len(), 7);
     assert_eq!(home_bar.actions[0].shortcut.as_deref(), Some("Alt+1"));
     harness.clear_captures();
 
@@ -5355,6 +5355,109 @@ fn top_result_does_not_promote_zero_follower_artist_over_exact_track_match() {
     };
     assert_eq!(artist_list.sections[0].title.as_deref(), Some("Top Result"));
     assert_eq!(artist_list.sections[0].items[0].title, "Hail The Sun");
+}
+
+#[test]
+fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 10_000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "device": {
+                "id": "soloist-id",
+                "name": "Spotifast Soloist",
+                "type": "Speaker",
+                "is_active": true,
+                "is_restricted": false,
+                "volume_percent": 95
+            },
+            "item": {
+                "id": "t-1",
+                "name": "Seek Me",
+                "uri": "spotify:track:t-1",
+                "duration_ms": 20_000,
+                "artists": [{ "id": "a1", "name": "Band" }],
+                "type": "track"
+            },
+            "context": null
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=0", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=20000", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=100", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/volume?volume_percent=90", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    // Seek back 15s from 10s clamps to 0s.
+    let rewound = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-seek-back",
+        json!({}),
+    );
+    assert_eq!(rewound.toast.as_ref().unwrap().title, "Rewound 15s");
+    match rewound.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.elapsed_secs, Some(0)),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    // Seek forward 15s from 10s clamps to 20s duration.
+    let forward = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-seek-forward",
+        json!({}),
+    );
+    assert_eq!(forward.toast.as_ref().unwrap().title, "Skipped +15s");
+    match forward.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.elapsed_secs, Some(20)),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    // Volume up from 95% clamps to 100%, then down 10% goes to 90%.
+    let vol_up = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-vol-up",
+        json!({}),
+    );
+    assert_eq!(vol_up.toast.as_ref().unwrap().title, "Volume");
+    assert_eq!(
+        vol_up.toast.as_ref().unwrap().message.as_deref(),
+        Some("100%")
+    );
+
+    let vol_down = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-vol-down",
+        json!({}),
+    );
+    assert_eq!(
+        vol_down.toast.as_ref().unwrap().message.as_deref(),
+        Some("90%")
+    );
 }
 
 trait GridViewTestExt {
