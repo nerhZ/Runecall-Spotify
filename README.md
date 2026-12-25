@@ -12,8 +12,9 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
   - **Saved Albums** and **Playlists**: 5-column square cover grids with pagination.
   - **Liked Songs**: paginated track list with play, open album, queue, remove with confirmation, switch device, web player, and copy link actions.
 - **Spotifast + Soloist Connect support**:
-  - Automatically selects the active device, then your preferred device, then any device named Spotifast or Soloist, then a Computer, then the first available device. Restricted devices are always skipped.
-  - Recovers from `404` / `NO_ACTIVE_DEVICE` playback errors by discovering an idle Spotifast or Soloist receiver, targeting it with `device_id`, and transferring playback when needed.
+  - Ranks non-restricted devices with your preferred device (exact ID, then name substring) first, then the active device, Soloist, Spotifast, Computer, and remaining devices. After an active device returns `403 Restriction violated`, non-preferred active devices are deferred to the end of recovery so the idle Soloist player is tried first.
+  - Recovers from `404` / `NO_ACTIVE_DEVICE` and `403 Restriction violated` playback errors across up to four ranked candidates, targeting each with `device_id` and transferring with `play: false` when needed.
+  - Transfers that start with `play: true` fall back to `play: false` when Spotify returns a `5xx` error or `403 Restriction violated`.
   - Shows a clear toast when no Connect device is online.
   - Never requires the official Spotify desktop app. Every playable item offers both **Open in Web Player** and **Open Spotify URI**.
 - **Now Playing**: album art, text progress bar, elapsed and total time, artist, album, device, volume, shuffle, repeat, context, explicit badge, and full playback actions. When Spotify returns `204 No Content`, the idle view lists online Connect devices and highlights Spotifast / Soloist.
@@ -22,7 +23,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 - **Playback actions** with shortcuts: Add to Queue (`Ctrl+Q`), Like / Unlike (`Ctrl+L`), Copy Link (`Ctrl+Shift+C`), Switch Device (`Ctrl+Shift+D`), and Toggle Detail (`Ctrl+D`).
 - **No-view commands** for play/pause, next track, previous track, and like/unlike current track.
 - **Root search index**: saved playlists and albums are indexed as Connect-backed `library` callbacks, rebuilt by `sync-library` and refreshed best-effort when browsing saved collections.
-- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device recovery, `429` messages using `Retry-After`, and 60 second host caching for saved collections, recent tracks, and top tracks.
+- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, and 60 second host caching for saved collections, recent tracks, and top tracks.
 
 ## Spotify app setup
 
@@ -49,13 +50,14 @@ The requested scopes are:
 
 Spotifast uses Spotify Soloist as its headless Spotify Connect player engine. Soloist appears in `GET /v1/me/player/devices` even while it is idle (`is_active == false`), and Spotifast users often do not have the official Electron Spotify desktop app installed.
 
-When a playback command returns `404` or a `NO_ACTIVE_DEVICE` error, the plugin:
+When a playback command returns `404`, `NO_ACTIVE_DEVICE`, or `403 Restriction violated`, the plugin:
 
 1. Calls `GET /v1/me/player/devices`.
-2. Picks the best non-restricted device with this priority: active, preferred device ID or name substring, Spotifast / Soloist name match, Computer, first available.
-3. Retries play and queue with `?device_id=<id>`.
-4. If play still returns `404`, transfers playback with `PUT /v1/me/player` and `{"device_ids": [id], "play": true}`, then retries play.
-5. For pause, next, and previous, transfers playback first and retries once.
+2. Ranks non-restricted devices with an ID: preferred device (exact ID, then name substring), active device, Soloist, Spotifast, Computer, then remaining devices. After an active-device `403 Restriction violated`, non-preferred active devices move to the end of the list.
+3. Tries up to four candidates. Play first sends `PUT /v1/me/player/play?device_id=<id>` with the original body. If that returns no active device or a restriction violation, the plugin transfers with `{"device_ids": [id], "play": false}` and retries play. Queue, pause, next, and previous transfer with `play: false` before retrying the targeted command.
+4. Explicitly configured preferred devices skip the untargeted play attempt and are targeted first.
+5. `401 Unauthorized` and `429 RateLimited` stop recovery immediately. Server errors and recoverable playback errors move on to the next ranked candidate.
+6. Device transfers that begin with `play: true` automatically retry with `play: false` on `5xx` server errors or `403 Restriction violated`.
 
 If no device is online, the plugin shows: `No active Spotify Connect device - open Spotifast / Soloist or Spotify`.
 
@@ -67,7 +69,7 @@ plugin.toml             Runecall manifest (protocol = 1)
 assets/spotify.svg      Monochrome Spotify icon (24x24 SVG)
 src/main.rs             Plugin trait, state, routing, actions, navigation
 src/api.rs              Spotify Web API client, 401 retry, response classification, cache helpers
-src/connect.rs          select_target_device and Connect recovery helpers
+src/connect.rs          Ranked device targeting and Connect recovery helpers
 src/model.rs            Spotify response parsing and domain models
 src/views.rs            List, Grid, Detail, Form, and ActionPanel builders
 src/index.rs            Root search index entries using library callbacks

@@ -179,6 +179,22 @@ impl ApiError {
             ApiErrorKind::NotFound { .. } | ApiErrorKind::NoActiveDevice
         )
     }
+
+    pub fn is_restriction_violated(&self) -> bool {
+        self.kind == ApiErrorKind::ClientError(403)
+            && self
+                .message
+                .to_ascii_lowercase()
+                .contains("restriction violated")
+    }
+
+    pub fn is_server_error(&self) -> bool {
+        matches!(self.kind, ApiErrorKind::ServerError(_))
+    }
+
+    pub fn is_recoverable_playback_error(&self) -> bool {
+        self.is_no_active_device() || self.is_restriction_violated()
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -673,5 +689,69 @@ mod tests {
             Some("Invalid market")
         );
         assert_eq!(spotify_error_message("<html>bad gateway</html>"), None);
+    }
+
+    #[test]
+    fn classifies_restriction_violated_and_recoverable_playback_errors() {
+        let restriction = ApiError::new(
+            ApiErrorKind::ClientError(403),
+            "Player command failed: Restriction violated",
+        );
+        assert!(restriction.is_restriction_violated());
+        assert!(restriction.is_recoverable_playback_error());
+        assert!(!restriction.is_no_active_device());
+        assert!(!restriction.is_server_error());
+
+        let uppercase = ApiError::new(
+            ApiErrorKind::ClientError(403),
+            "PLAYER COMMAND FAILED: RESTRICTION VIOLATED",
+        );
+        assert!(uppercase.is_restriction_violated());
+        assert!(uppercase.is_recoverable_playback_error());
+    }
+
+    #[test]
+    fn restriction_violated_requires_403_and_matching_message() {
+        let other_403 = ApiError::new(
+            ApiErrorKind::ClientError(403),
+            "Player command failed: Premium required",
+        );
+        assert!(!other_403.is_restriction_violated());
+        assert!(!other_403.is_recoverable_playback_error());
+
+        let other_status = ApiError::new(ApiErrorKind::ClientError(400), "Restriction violated");
+        assert!(!other_status.is_restriction_violated());
+        assert!(!other_status.is_recoverable_playback_error());
+
+        let server_with_message =
+            ApiError::new(ApiErrorKind::ServerError(500), "Restriction violated");
+        assert!(!server_with_message.is_restriction_violated());
+        assert!(!server_with_message.is_recoverable_playback_error());
+    }
+
+    #[test]
+    fn classifies_server_errors_and_existing_playback_failures() {
+        let server = ApiError::new(ApiErrorKind::ServerError(500), "Server error.");
+        assert!(server.is_server_error());
+        assert!(!server.is_recoverable_playback_error());
+
+        let no_active = ApiError::new(
+            ApiErrorKind::NotFound {
+                no_active_device: true,
+            },
+            "No active device",
+        );
+        assert!(no_active.is_no_active_device());
+        assert!(no_active.is_recoverable_playback_error());
+        assert!(!no_active.is_restriction_violated());
+
+        let rate_limited = ApiError::new(
+            ApiErrorKind::RateLimited {
+                retry_after_secs: Some(10),
+            },
+            "Spotify rate limit reached.",
+        );
+        assert!(!rate_limited.is_recoverable_playback_error());
+        assert!(!rate_limited.is_server_error());
     }
 }

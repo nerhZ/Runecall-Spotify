@@ -1725,6 +1725,74 @@ fn play_pause_recovers_to_idle_spotifast_soloist_device() {
 }
 
 #[test]
+fn play_pause_recovers_from_restriction_violated_by_targeting_inactive_soloist() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("GET", "/v1/me/player", 204);
+    fake.respond_error_path(
+        "PUT",
+        "/v1/me/player/play",
+        403,
+        "CHECK_SKIPPED",
+        "Player command failed: Restriction violated",
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![
+            json!({
+                "id": "spotifast-active",
+                "is_active": true,
+                "is_restricted": false,
+                "name": "Spotifast",
+                "type": "Computer",
+                "volume_percent": 70
+            }),
+            json!({
+                "id": "soloist-live",
+                "is_active": false,
+                "is_restricted": false,
+                "name": "Spotifast Soloist (58c712a3)",
+                "type": "Speaker",
+                "volume_percent": 80
+            }),
+        ]),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/play?device_id=soloist-live", 204);
+    let mut harness = initialized(fake);
+
+    let outcome = harness.no_view("play-pause");
+    assert!(!outcome.close_overlay);
+    let toast = outcome.toast.expect("play-pause toast");
+    assert_eq!(toast.title, "Playing");
+    assert_eq!(
+        toast.message.as_deref(),
+        Some("Playing on Spotifast Soloist (58c712a3)")
+    );
+    assert_eq!(toast.style, ToastStyle::Success);
+
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+            ("PUT".to_string(), spotify_url("/v1/me/player/play")),
+            ("GET".to_string(), spotify_url("/v1/me/player/devices")),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/play?device_id=soloist-live")
+            ),
+        ]
+    );
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| !request.url.contains("spotifast-active"))
+    );
+}
+
+#[test]
 fn play_pause_reports_missing_connect_device_clearly() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
@@ -1797,7 +1865,7 @@ fn play_recovers_after_idle_device_retry_still_returns_not_found() {
     let transfer = &harness.fake.http_requests[4];
     assert_eq!(
         json_body(transfer),
-        json!({ "device_ids": ["soloist-id"], "play": true })
+        json!({ "device_ids": ["soloist-id"], "play": false })
     );
     let final_play = &harness.fake.http_requests[5];
     assert!(final_play.body.is_none());
