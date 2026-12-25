@@ -1,0 +1,106 @@
+id = "spotify"
+name = "Spotify"
+version = "0.1.0"
+protocol = 1
+description = "Search, browse, and control Spotify and Spotifast (Soloist) playback from Runecall."
+author = "Runecall"
+homepage = "https://github.com/runecall/runecall-spotify"
+icon = "assets/spotify.svg"
+
+[executable]
+windows = "target/release/runecall-spotify.exe"
+linux = "target/release/runecall-spotify"
+
+[[commands]]
+id = "library"
+title = "Spotify"
+subtitle = "Search, browse, and control Spotify and Spotifast"
+mode = "view"
+keyword = "sp"
+keywords = ["spotify", "spotifast", "soloist", "music", "tracks", "albums", "playlists"]
+placeholder = "Search Spotify tracks, albums, artists, playlists..."
+
+[[commands]]
+id = "now-playing"
+title = "Spotify Now Playing"
+subtitle = "View and control the current Spotify track"
+mode = "view"
+keywords = ["spotify", "spotifast", "music", "playing", "song"]
+
+[[commands]]
+id = "devices"
+title = "Spotify Connect Devices"
+subtitle = "Switch playback between Spotifast, Soloist, and Spotify Connect devices"
+mode = "view"
+keywords = ["spotify", "spotifast", "soloist", "device", "connect", "speaker"]
+
+[[commands]]
+id = "play-pause"
+title = "Spotify: Play / Pause"
+subtitle = "Toggle current Spotify playback"
+mode = "no-view"
+keywords = ["spotify", "spotifast", "play", "pause", "music"]
+
+[[commands]]
+id = "next-track"
+title = "Spotify: Next Track"
+subtitle = "Skip to the next track"
+mode = "no-view"
+keywords = ["spotify", "spotifast", "next", "skip"]
+
+[[commands]]
+id = "prev-track"
+title = "Spotify: Previous Track"
+subtitle = "Return to the previous track"
+mode = "no-view"
+keywords = ["spotify", "spotifast", "previous", "back"]
+
+[[commands]]
+id = "like-current"
+title = "Spotify: Like Current Track"
+subtitle = "Add or remove the current track from Liked Songs"
+mode = "no-view"
+keywords = ["spotify", "like", "save", "heart"]
+
+[[commands]]
+id = "sync-library"
+title = "Sync Spotify Library"
+subtitle = "Refresh saved playlists and albums in root search"
+mode = "index"
+
+[[commands]]
+id = "account"
+title = "Spotify Account"
+subtitle = "Connect, reconnect, or disconnect Spotify"
+mode = "view"
+keywords = ["spotify", "spotifast", "setup", "login", "logout", "settings"]
+
+[[preferences]]
+key = "client_id"
+title = "Spotify Client ID"
+description = "Optional custom Spotify app client ID override"
+kind = "text"
+required = false
+default = ""
+
+[[preferences]]
+key = "market"
+title = "Market"
+description = "Optional ISO 3166-1 alpha-2 country code such as US, GB, or AU"
+kind = "text"
+required = false
+default = ""
+
+[[preferences]]
+key = "preferred_device"
+title = "Preferred Playback Device"
+description = "Optional Connect device name, substring, or ID such as Spotifast or Soloist"
+kind = "text"
+required = false
+default = ""
+
+[permissions]
+network = ["api.spotify.com", "accounts.spotify.com", "i.scdn.co", "*.scdn.co", "*.spotifycdn.com"]
+oauth = ["spotify"]
+open_uri = ["spotify", "https"]
+clipboard = true
