@@ -3690,6 +3690,7 @@ fn status_bar_actions_route_and_refresh_status() {
     fake.respond_status_path("PUT", "/v1/me/player/pause", 204);
     fake.respond_status_path("POST", "/v1/me/player/next", 204);
     fake.respond_status_path("POST", "/v1/me/player/previous", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=0", 204);
     let mut harness = initialized(fake);
     let home = harness.open("library", "", json!({}));
     let Some(StatusBarUpdate::Set(home_bar)) = home.status_bar.as_ref() else {
@@ -3753,14 +3754,14 @@ fn status_bar_actions_route_and_refresh_status() {
         "status-prev-track",
         json!({}),
     );
-    assert_eq!(previous.toast.as_ref().unwrap().title, "Previous Track");
+    assert_eq!(previous.toast.as_ref().unwrap().title, "Restarted Track");
     assert!(matches!(previous.status_bar, Some(StatusBarUpdate::Set(_))));
     assert_eq!(
         request_pairs(&harness.fake),
-        vec![
-            ("POST".to_string(), spotify_url("/v1/me/player/previous")),
-            ("GET".to_string(), spotify_url("/v1/me/player")),
-        ]
+        vec![(
+            "PUT".to_string(),
+            spotify_url("/v1/me/player/seek?position_ms=0")
+        )]
     );
 }
 
@@ -4884,6 +4885,189 @@ fn playlists_tab_loads_playlist_with_null_images() {
     let grid = expect_grid(&frame);
     assert_eq!(grid.items_len_for_test(), 1);
     assert_eq!(grid.sections[0].items[0].title, "Coverless Playlist");
+}
+
+#[test]
+fn previous_track_rewinds_to_start_when_past_three_seconds() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 45_000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "id": "t-rewind",
+                "name": "Rewind Me",
+                "uri": "spotify:track:t-rewind",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Artist" }],
+                "type": "track"
+            },
+            "context": null
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/seek?position_ms=0", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness.fake.http_requests.clear();
+
+    let rewound = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-prev-track",
+        json!({}),
+    );
+    assert_eq!(rewound.toast.as_ref().unwrap().title, "Restarted Track");
+    match rewound.status_bar.as_ref().expect("updated status bar") {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.title, "Rewind Me");
+            assert_eq!(bar.progress, Some(0.0));
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![(
+            "PUT".to_string(),
+            spotify_url("/v1/me/player/seek?position_ms=0")
+        )]
+    );
+}
+
+#[test]
+fn previous_track_falls_back_to_played_history_on_restriction_violated() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        json!({
+            "is_playing": true,
+            "progress_ms": 1_000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "id": "t-a",
+                "name": "Track A",
+                "uri": "spotify:track:t-a",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "a1", "name": "Band" }],
+                "type": "track"
+            },
+            "context": null
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("POST", "/v1/me/player/next", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/search?q=artist%3A%22Band%22&type=track&limit=10",
+        json!({
+            "tracks": {
+                "items": [{
+                    "id": "t-b",
+                    "name": "Track B",
+                    "uri": "spotify:track:t-b",
+                    "duration_ms": 180_000,
+                    "artists": [{ "id": "a1", "name": "Band" }],
+                    "type": "track"
+                }]
+            }
+        }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/play", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        json!({
+            "devices": [{
+                "id": "soloist-id",
+                "name": "Spotifast Soloist",
+                "type": "Speaker",
+                "is_active": true,
+                "is_restricted": false,
+                "volume_percent": 50
+            }]
+        }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player", 204);
+    fake.respond_error_path(
+        "POST",
+        "/v1/me/player/previous",
+        403,
+        "RESTRICTION_VIOLATED",
+        "Player command failed: Restriction violated",
+    );
+    fake.respond_error_path(
+        "POST",
+        "/v1/me/player/previous?device_id=soloist-id",
+        403,
+        "RESTRICTION_VIOLATED",
+        "Player command failed: Restriction violated",
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+
+    // Skip standalone Track A -> Track B (records Track A in played_history).
+    let next = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-next-track",
+        json!({}),
+    );
+    assert_eq!(next.toast.as_ref().unwrap().title, "Next Track");
+
+    // Now Alt+2 at 0ms hits 403 Restriction violated and replays Track A from history.
+    harness.fake.http_requests.clear();
+    let prev = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-prev-track",
+        json!({}),
+    );
+    assert_eq!(prev.toast.as_ref().unwrap().title, "Previous Track");
+    assert_eq!(
+        prev.toast.as_ref().unwrap().message.as_deref(),
+        Some("Playing Track A")
+    );
+    match prev.status_bar.as_ref().expect("updated status bar") {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.title, "Track A"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+    let play_req = harness
+        .fake
+        .http_requests
+        .iter()
+        .find(|req| req.method == "PUT" && req.url.ends_with("/v1/me/player/play"))
+        .expect("history play request");
+    let body: Value = serde_json::from_str(play_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["uris"], json!(["spotify:track:t-a"]));
 }
 
 trait GridViewTestExt {
