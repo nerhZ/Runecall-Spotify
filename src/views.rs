@@ -1439,6 +1439,22 @@ fn top_result_for(results: &SearchResults, query: &str) -> Option<TopResult> {
     if query_lower.is_empty() {
         return None;
     }
+    let top_track = results.tracks.first();
+    let top_track_strong =
+        top_track.is_some_and(|track| strong_match_score(&track.name, &query_lower).is_some());
+    let top_track_exact =
+        top_track.is_some_and(|track| track.name.trim().to_lowercase() == query_lower);
+
+    let artist_matches_top_tracks = |artist_name: &str, count: usize| {
+        let needle = artist_name.trim().to_lowercase();
+        results.tracks.iter().take(count).any(|track| {
+            track
+                .artists
+                .iter()
+                .any(|credit| credit.trim().to_lowercase() == needle)
+        })
+    };
+
     let mut best: Option<(f32, u8, TopResult)> = None;
     let mut consider = |name: &str, tie: u8, result: TopResult| {
         let Some(score) = strong_match_score(name, &query_lower) else {
@@ -1455,11 +1471,23 @@ fn top_result_for(results: &SearchResults, query: &str) -> Option<TopResult> {
             best = Some((score, tie, result));
         }
     };
+
     for (index, artist) in results.artists.iter().enumerate() {
-        consider(&artist.name, 0, TopResult::Artist(index));
+        let allowed = if top_track_strong {
+            artist.followers >= 10_000 || artist_matches_top_tracks(&artist.name, 1)
+        } else if artist.followers == 0 && !results.tracks.is_empty() {
+            artist_matches_top_tracks(&artist.name, 3)
+        } else {
+            true
+        };
+        if allowed {
+            consider(&artist.name, 0, TopResult::Artist(index));
+        }
     }
-    for (index, album) in results.albums.iter().enumerate() {
-        consider(&album.name, 1, TopResult::Album(index));
+    if !top_track_exact {
+        for (index, album) in results.albums.iter().enumerate() {
+            consider(&album.name, 1, TopResult::Album(index));
+        }
     }
     best.map(|(_, _, result)| result)
 }

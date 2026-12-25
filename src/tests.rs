@@ -5284,6 +5284,79 @@ fn launch_probes_currently_playing_and_online_soloist_for_paused_song() {
     }
 }
 
+#[test]
+fn top_result_does_not_promote_zero_follower_artist_over_exact_track_match() {
+    use crate::model::{Album, Artist, SearchResults, Track};
+
+    let mut state = LibraryState::fresh("last christmas");
+    state.query = "last christmas".to_string();
+    state.search_effective_query = "last christmas".to_string();
+    state.search_scope = SearchScope::All;
+    state.search_query = "last christmas".to_string();
+    state.search = Some(SearchResults {
+        tracks: vec![Track {
+            id: "wham-lc".to_string(),
+            name: "Last Christmas".to_string(),
+            artists: vec!["Wham!".to_string()],
+            album_name: Some("LAST CHRISTMAS".to_string()),
+            duration_ms: 262_000,
+            ..Track::default()
+        }],
+        artists: vec![Artist {
+            id: "obscure".to_string(),
+            name: "Last Christmas".to_string(),
+            followers: 0,
+            ..Artist::default()
+        }],
+        albums: vec![Album {
+            id: "album-lc".to_string(),
+            name: "Last Christmas".to_string(),
+            ..Album::default()
+        }],
+        playlists: Vec::new(),
+    });
+    let view = views::build_search_view(&state, None, None);
+    let View::List(list) = view else {
+        panic!("expected All search list view");
+    };
+    assert_eq!(list.sections[0].title.as_deref(), Some("Tracks"));
+    assert_eq!(list.sections[0].items[0].title, "Last Christmas");
+    assert!(
+        list.sections[0].items[0]
+            .subtitle
+            .as_deref()
+            .unwrap_or("")
+            .contains("Wham!")
+    );
+
+    // Searching an actual artist whose top track credits them still promotes the Artist.
+    state.query = "hail the sun".to_string();
+    state.search_effective_query = "hail the sun".to_string();
+    state.search_query = "hail the sun".to_string();
+    state.search = Some(SearchResults {
+        tracks: vec![Track {
+            id: "hts-t1".to_string(),
+            name: "Hail The Sun".to_string(),
+            artists: vec!["Hail The Sun".to_string()],
+            ..Track::default()
+        }],
+        artists: vec![Artist {
+            id: "hts".to_string(),
+            name: "Hail The Sun".to_string(),
+            followers: 0,
+            ..Artist::default()
+        }],
+        albums: Vec::new(),
+        playlists: Vec::new(),
+    });
+    let artist_view = views::build_search_view(&state, None, None);
+    let View::List(artist_list) = artist_view else {
+        panic!("expected All search list view");
+    };
+    assert_eq!(artist_list.sections[0].title.as_deref(), Some("Top Result"));
+    assert_eq!(artist_list.sections[0].items[0].title, "Hail The Sun");
+}
+
 trait GridViewTestExt {
     fn items_len_for_test(&self) -> usize;
 }
