@@ -17,11 +17,10 @@ pub const VIEW_LIBRARY_LIKED: &str = "library-liked";
 pub const VIEW_NOW_PLAYING: &str = "now-playing";
 pub const VIEW_DEVICES: &str = "devices";
 pub const VIEW_ACCOUNT: &str = "account";
-pub const VIEW_SETUP_GUIDE: &str = "setup-guide";
+pub const VIEW_SETUP_CREATE_APP: &str = "setup-create-app";
+pub const VIEW_SETUP_REDIRECT_URI: &str = "setup-redirect-uri";
 pub const SETUP_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 pub const SETUP_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
-pub const SETUP_FORM_GUIDE_HINT: &str =
-    "New to Spotify setup? Select the Setup Guide button below for step-by-step instructions.";
 pub const MARKET_OPTIONS: [(&str, &str); 8] = [
     ("", "Auto"),
     ("US", "United States"),
@@ -65,15 +64,6 @@ impl LibraryTab {
             Self::Albums => "Saved Albums",
             Self::Playlists => "Playlists",
             Self::Liked => "Liked Songs",
-        }
-    }
-
-    pub fn view_id(self) -> &'static str {
-        match self {
-            Self::Search => VIEW_LIBRARY_SEARCH,
-            Self::Albums => VIEW_LIBRARY_ALBUMS,
-            Self::Playlists => VIEW_LIBRARY_PLAYLISTS,
-            Self::Liked => VIEW_LIBRARY_LIKED,
         }
     }
 
@@ -445,6 +435,7 @@ fn play_track_action(track: &Track, context_uri: Option<&str>, position: Option<
         "title": track.name,
         "image_url": track.image_url,
         "is_episode": track.is_episode,
+        "track": track,
     });
     if let Some(context_uri) = context_uri.filter(|uri| !uri.is_empty()) {
         payload["context_uri"] = json!(context_uri);
@@ -1220,161 +1211,166 @@ pub fn apply_status_bar(frame: RenderFrame, playback: Option<&Playback>) -> Rend
     }
 }
 
-pub fn build_setup_form(
-    config: &PluginConfig,
-    connected: bool,
-    client_id_error: Option<&str>,
-) -> FormView {
+pub fn build_setup_step_one_view() -> FormView {
+    let dashboard_field = FormField {
+        id: "dashboard_url".to_string(),
+        label: "Spotify Developer Dashboard".to_string(),
+        description: Some(
+            "Create a Spotify app, enable Web API, and save. You will add the Redirect URI in Step 2 and copy the Client ID in Step 3."
+                .to_string(),
+        ),
+        required: false,
+        error: None,
+        kind: FormFieldKind::Text {
+            value: SETUP_DASHBOARD_URL.to_string(),
+            placeholder: None,
+        },
+    };
+    let actions = vec![
+        Action::callback("setup-next", "Next: Copy Redirect URI", json!({})).tone(Tone::Accent),
+        Action::callback(
+            "already-have-client-id",
+            "I already have a Client ID",
+            json!({}),
+        )
+        .tone(Tone::Muted),
+    ];
+
+    FormView::new(VIEW_SETUP_CREATE_APP, "Step 1 of 3: Create a Spotify App")
+        .submit_label("Open Spotify Developer Dashboard")
+        .field(dashboard_field)
+        .actions(panel(actions))
+}
+
+pub fn build_setup_step_two_view() -> FormView {
+    let redirect_uri_field = FormField {
+        id: "redirect_uri".to_string(),
+        label: "Redirect URI".to_string(),
+        description: Some(
+            "In your Spotify app settings, select Edit settings, paste this Redirect URI under Redirect URIs, click Add, then Save. Optional fallback ports: 43822 and 43823."
+                .to_string(),
+        ),
+        required: false,
+        error: None,
+        kind: FormFieldKind::Text {
+            value: SETUP_REDIRECT_URI.to_string(),
+            placeholder: None,
+        },
+    };
+    let actions = vec![
+        Action::callback("back-to-step-1", "Back to Step 1", json!({})).tone(Tone::Neutral),
+        Action::callback("setup-connect", "Next: Enter Client ID", json!({})).tone(Tone::Accent),
+        Action::open_uri("open-dashboard", "Open Dashboard", SETUP_DASHBOARD_URL)
+            .icon(named_icon("external"))
+            .tone(Tone::Neutral),
+    ];
+
+    FormView::new(VIEW_SETUP_REDIRECT_URI, "Step 2 of 3: Add Redirect URI")
+        .submit_label("Copy Redirect URI")
+        .field(redirect_uri_field)
+        .actions(panel(actions))
+}
+
+fn client_id_field(config: &PluginConfig, client_id_error: Option<&str>) -> FormField {
+    FormField {
+        id: "client_id".to_string(),
+        label: "Spotify Client ID".to_string(),
+        description: Some(
+            "Paste the 32-character Client ID from your Spotify app. No Client Secret is needed."
+                .to_string(),
+        ),
+        required: true,
+        error: client_id_error.map(str::to_string),
+        kind: FormFieldKind::Text {
+            value: config.client_id.clone(),
+            placeholder: Some("Spotify app Client ID".to_string()),
+        },
+    }
+}
+
+fn preferred_device_field(config: &PluginConfig) -> FormField {
+    FormField {
+        id: "preferred_device".to_string(),
+        label: "Preferred Playback Device".to_string(),
+        description: Some(
+            "Optional Connect device name, substring, or ID. Spotifast and Soloist devices are detected automatically when blank."
+                .to_string(),
+        ),
+        required: false,
+        error: None,
+        kind: FormFieldKind::Text {
+            value: config.preferred_device.clone(),
+            placeholder: Some("Spotifast or Soloist (auto-detected if blank)".to_string()),
+        },
+    }
+}
+
+fn market_field(config: &PluginConfig) -> FormField {
     let market_value = if config.market.trim().is_empty() {
         String::new()
     } else {
         config.market.trim().to_ascii_uppercase()
     };
-    let fields = [
-        FormField {
-            id: "client_id".to_string(),
-            label: "Spotify Client ID".to_string(),
-            description: Some(format!(
-                "{SETUP_FORM_GUIDE_HINT}\n\nCreate an app in the Spotify Developer Dashboard and add http://127.0.0.1:43821/callback as a Redirect URI (optionally http://127.0.0.1:43822/callback and http://127.0.0.1:43823/callback). Paste the app's Client ID below."
-            )),
-            required: true,
-            error: client_id_error.map(str::to_string),
-            kind: FormFieldKind::Text {
-                value: config.client_id.clone(),
-                placeholder: Some("Spotify app Client ID".to_string()),
-            },
+    FormField {
+        id: "market".to_string(),
+        label: "Market / Country".to_string(),
+        description: Some(
+            "Optional ISO 3166-1 alpha-2 market used for catalog search. Leave on Auto to use your Spotify account market."
+                .to_string(),
+        ),
+        required: false,
+        error: None,
+        kind: FormFieldKind::Dropdown {
+            value: Some(market_value),
+            options: MARKET_OPTIONS
+                .iter()
+                .map(|(value, label)| FilterOption {
+                    id: (*value).to_string(),
+                    label: (*label).to_string(),
+                })
+                .collect(),
         },
-        FormField {
-            id: "preferred_device".to_string(),
-            label: "Preferred Playback Device".to_string(),
-            description: Some(
-                "Optional Connect device name, substring, or ID. Spotifast and Soloist devices are detected automatically when blank."
-                    .to_string(),
-            ),
-            required: false,
-            error: None,
-            kind: FormFieldKind::Text {
-                value: config.preferred_device.clone(),
-                placeholder: Some("Spotifast or Soloist (auto-detected if blank)".to_string()),
-            },
-        },
-        FormField {
-            id: "market".to_string(),
-            label: "Market / Country".to_string(),
-            description: Some(
-                "Optional ISO 3166-1 alpha-2 market used for catalog search. Leave on Auto to use your Spotify account market."
-                    .to_string(),
-            ),
-            required: false,
-            error: None,
-            kind: FormFieldKind::Dropdown {
-                value: Some(market_value),
-                options: MARKET_OPTIONS
-                    .iter()
-                    .map(|(value, label)| FilterOption {
-                        id: (*value).to_string(),
-                        label: (*label).to_string(),
-                    })
-                    .collect(),
-            },
-        },
-    ];
-    let [client_id_field, preferred_device_field, market_field] = fields;
-
-    let mut actions = vec![
-        Action::callback("setup-guide", "Setup Guide", json!({})).tone(Tone::Accent),
-        Action::copy_text(
-            "copy-redirect-uri",
-            "Copy Redirect URI",
-            SETUP_REDIRECT_URI,
-            false,
-        )
-        .tone(Tone::Neutral),
-        Action::open_uri(
-            "open-dashboard",
-            "Open Spotify Dashboard",
-            SETUP_DASHBOARD_URL,
-        )
-        .tone(Tone::Neutral),
-    ];
-    if connected {
-        actions.push(
-            Action::callback("disconnect", "Disconnect Spotify", json!({}))
-                .icon(named_icon("logout"))
-                .tone(Tone::Danger)
-                .confirm(ConfirmDialog {
-                    title: "Disconnect Spotify?".to_string(),
-                    message: Some(
-                        "This removes stored Spotify tokens and cached library data from Runecall. Your Spotify account is not changed."
-                            .to_string(),
-                    ),
-                    confirm_label: "Disconnect".to_string(),
-                    cancel_label: "Cancel".to_string(),
-                    destructive: true,
-                }),
-        );
     }
+}
 
-    FormView::new(VIEW_ACCOUNT, "Spotify Account")
-        .submit_label(if connected {
-            "Save & Reconnect"
-        } else {
-            "Connect Spotify"
-        })
-        .field(client_id_field)
-        .field(preferred_device_field)
-        .field(market_field)
+pub fn build_connect_form(config: &PluginConfig, client_id_error: Option<&str>) -> FormView {
+    let actions = vec![
+        Action::callback("back-to-step-2", "Back to Step 2", json!({})).tone(Tone::Neutral),
+        Action::open_uri("open-dashboard", "Open Dashboard", SETUP_DASHBOARD_URL)
+            .icon(named_icon("external"))
+            .tone(Tone::Neutral),
+    ];
+    FormView::new(VIEW_ACCOUNT, "Step 3 of 3: Connect Spotify")
+        .submit_label("Connect Spotify")
+        .field(client_id_field(config, client_id_error))
         .actions(panel(actions))
 }
 
-pub fn build_setup_guide_view() -> DetailView {
-    let markdown = format!(
-        "1. Click **Open Spotify Dashboard** (your form stays saved in Runecall when the browser opens).\n\
-         2. Click **Create app**, name it e.g. `Runecall Spotify`, and add the Redirect URI `{SETUP_REDIRECT_URI}` (optionally also `43822` and `43823`).\n\
-         3. Save the app, open **Settings**, and copy your **Client ID** (no Client Secret is needed).\n\
-         4. Press your Runecall hotkey to return right to the setup form, paste the Client ID, and click **Connect Spotify**."
-    );
-
-    DetailView::new(VIEW_SETUP_GUIDE, "Spotify Setup Guide")
-        .markdown(markdown)
-        .metadata([
-            MetadataItem::Label {
-                title: "Redirect URI".to_string(),
-                value: SETUP_REDIRECT_URI.to_string(),
-                tone: Tone::Neutral,
-            },
-            MetadataItem::Label {
-                title: "Auth Mode".to_string(),
-                value: "OAuth PKCE".to_string(),
-                tone: Tone::Neutral,
-            },
-            MetadataItem::Label {
-                title: "Fallback Ports".to_string(),
-                value: "43822, 43823".to_string(),
-                tone: Tone::Muted,
-            },
-            MetadataItem::Link {
-                title: "Spotify Developer Dashboard".to_string(),
-                text: "Open Spotify Dashboard".to_string(),
-                url: SETUP_DASHBOARD_URL.to_string(),
-            },
-        ])
-        .actions(panel(vec![
-            Action::open_uri(
-                "open-dashboard",
-                "Open Spotify Dashboard",
-                SETUP_DASHBOARD_URL,
-            )
-            .tone(Tone::Accent),
-            Action::copy_text(
-                "copy-redirect-uri",
-                "Copy Redirect URI",
-                SETUP_REDIRECT_URI,
-                false,
-            )
+pub fn build_account_form(config: &PluginConfig, client_id_error: Option<&str>) -> FormView {
+    let actions = vec![
+        Action::open_uri("open-dashboard", "Open Dashboard", SETUP_DASHBOARD_URL)
+            .icon(named_icon("external"))
             .tone(Tone::Neutral),
-            Action::pop("back-to-setup-form", "Back to Setup Form").tone(Tone::Neutral),
-        ]))
+        Action::callback("disconnect", "Disconnect Spotify", json!({}))
+            .icon(named_icon("logout"))
+            .tone(Tone::Danger)
+            .confirm(ConfirmDialog {
+                title: "Disconnect Spotify?".to_string(),
+                message: Some(
+                    "This removes stored Spotify tokens and cached library data from Runecall. Your Spotify account is not changed."
+                        .to_string(),
+                ),
+                confirm_label: "Disconnect".to_string(),
+                cancel_label: "Cancel".to_string(),
+                destructive: true,
+            }),
+    ];
+    FormView::new(VIEW_ACCOUNT, "Spotify Account")
+        .submit_label("Save & Reconnect")
+        .field(client_id_field(config, client_id_error))
+        .field(preferred_device_field(config))
+        .field(market_field(config))
+        .actions(panel(actions))
 }
 
 pub fn build_search_loading_view(query: &str, showing_detail: bool) -> ListView {

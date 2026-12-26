@@ -20,12 +20,12 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 
 ## Features
 
-- **Account setup guide**: the setup form opens with a short hint pointing to the inline **Setup Guide**, **Copy Redirect URI**, and **Open Spotify Dashboard** buttons. The guide keeps your form saved in Runecall while you create the Spotify app, then returns you to setup.
+- **Guided three-step account onboarding**: Step 1 has a primary **Open Spotify Developer Dashboard** button and quick actions to continue. Step 2 shows the Redirect URI with instructions for adding it to the Spotify app and a primary **Copy Redirect URI** button. Step 3 asks only for the **Spotify Client ID** and confirms with **Connect Spotify**. Once connected, the account form keeps Market and Preferred Playback Device editable alongside reconnect and disconnect.
 - **Spotify (`sp`) library hub** with filter tabs:
   - **Search**: home view with Now Playing (including the active device, plus the playing playlist or album), Recently Played, and Top Tracks. Non-empty queries switch to dynamic **All / Tracks / Albums / Artists / Playlists** scopes that reuse cached results, support inline prefixes (`a`, `album`, `ar`, `artist`, `p`, `playlist`, `t`, `track`), promote a strong Top Result, and render Albums and Playlists as cover grids.
   - **Saved Albums** and **Playlists**: 5-column square cover grids with 50-item pages. The playing playlist or album is promoted to the first tile with a Playing or Paused badge.
   - **Liked Songs**: paginated track list with play, open album, queue, remove with confirmation, switch device, web player, and copy link actions.
-  - **Auto-load on search**: searching inside paginated Playlists, Saved Albums, Saved Playlists, Liked Songs, or Album tracklists automatically loads remaining pages up to 500 items, then filters the complete list locally at 0 ms.
+  - **Auto-load on search**: searching inside paginated playlist tracks, album tracklists, Saved Albums, Playlists, or Liked Songs automatically loads every remaining page, streams results into the view as each page arrives, then filters the complete list locally at 0 ms. Normal browsing still loads 50 items at a time.
 - **Now Playing status bar**: displays track art, title, artist, elapsed and total time, live progress, equalizer activity, and eight shortcuts: `Alt+1` Play/Pause, `Alt+2` Previous, `Alt+3` Next, `Alt+Left` -15s, `Alt+Right` +15s, `Alt+-` Vol -, `Alt+=` Vol +, and `Alt+R` Cycle Repeat (Off, Context, Track). It is refreshed after playback actions and cleared on disconnect or session expiry.
 - **Spotifast + Soloist Connect support**:
   - Ranks non-restricted devices with your preferred device (exact ID, then name substring) first, then the active device, Soloist, Spotifast, Computer, and remaining devices. After an active device returns `403 Restriction violated`, non-preferred active devices are deferred to the end of recovery so the idle Soloist player is tried first.
@@ -40,16 +40,17 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 - **Playback actions** with shortcuts: Add to Queue (`Ctrl+Q`), Like / Unlike (`Ctrl+L`), Copy Link (`Ctrl+Shift+C`), Switch Device (`Ctrl+Shift+D`), and Toggle Detail (`Ctrl+D`).
 - **No-view commands** for play/pause, next track, previous track, and like/unlike current track.
 - **Root search index**: saved playlists and albums are indexed as Connect-backed `library` callbacks, rebuilt by `sync-library` and refreshed best-effort when browsing saved collections.
-- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to the prefilled Connect form, offline-safe token preservation for transient errors, and 60 second host caching for saved collections, recent tracks, and top tracks.
+- **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to Step 3 with a saved Client ID prefilled, offline-safe token preservation for transient errors, and 60 second host caching for saved collections, recent tracks, and top tracks.
 
 ## Spotify app setup
 
-1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app.
-2. Add this Redirect URI exactly: `http://127.0.0.1:43821/callback`.
+1. Open the library hub with `sp` (or `spotify`, `spotifast`, or `soloist`), or open **Spotify Account**. On a fresh install, Runecall starts at **Step 1 of 3: Create a Spotify App**.
+2. In Step 1, select **Open Spotify Developer Dashboard** and create an app, or select **Next: Copy Redirect URI**.
+3. In Step 2, select **Copy Redirect URI**, then in your Spotify app settings click **Edit settings**, paste `http://127.0.0.1:43821/callback` under **Redirect URIs**, click **Add**, and save.
    - Optional fallback ports: `http://127.0.0.1:43822/callback` and `http://127.0.0.1:43823/callback`.
-3. Copy the app's **Client ID**.
-4. In Runecall, open **Spotify Account**, paste the Client ID, optionally choose a market and preferred device, and select **Connect Spotify**.
-5. On first launch, use `sp` (or `spotify`, `spotifast`, or `soloist`) to open the library hub.
+4. Enable **Web API**, save the app, and copy its 32-character **Client ID**.
+5. Select **Next: Enter Client ID** (or **I already have a Client ID** from Step 1), paste the Client ID, and select **Connect Spotify**.
+6. After connecting, open **Spotify Account** to edit **Market / Country** or **Preferred Playback Device**, reconnect, or disconnect.
 
 The requested scopes are:
 
@@ -117,7 +118,7 @@ src/tests.rs            In-memory JSON-RPC end-to-end tests
 | `market` | `text` | Optional ISO 3166-1 alpha-2 market code such as `US`, `GB`, or `AU` |
 | `preferred_device` | `text` | Optional Connect device name, substring, or ID such as `Spotifast` or `Soloist` |
 
-The setup form stores these values as plugin secrets. Secret values take precedence over `InitializeParams.preferences`.
+The setup and account forms store these values as plugin secrets. Secret values take precedence over `InitializeParams.preferences`.
 
 ## Permissions
 
@@ -147,7 +148,7 @@ The manifest expects `target/release/runecall-spotify.exe` on Windows and `targe
    ```
 
 3. Restart or reload plugins in Runecall.
-4. Open **Spotify Account** and connect with your Client ID.
+4. Open **Spotify Account** and follow the three-step setup to connect with your Client ID.
 
 ## Verification
 

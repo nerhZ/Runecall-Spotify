@@ -10,6 +10,7 @@ mod util;
 mod views;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use runecall_plugin_sdk::builders::*;
 use runecall_plugin_sdk::proto::PROTOCOL_VERSION;
@@ -38,7 +39,8 @@ use crate::views::{
 };
 
 const PROGRAM_NAME: &str = "runecall-spotify";
-const MAX_AUTO_LOAD_ITEMS: usize = 500;
+const PLAYBACK_SYNC_ATTEMPTS: usize = 5;
+const PLAYBACK_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RootKind {
@@ -71,6 +73,14 @@ enum ConnectionState {
     RefreshFailed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SetupStep {
+    #[default]
+    OpenDashboard,
+    RedirectUri,
+    Connect,
+}
+
 #[derive(Clone, Debug)]
 enum ViewContext {
     Root(RootContext),
@@ -98,7 +108,145 @@ enum ViewContext {
         view_id: String,
     },
     Devices,
-    SetupGuide,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlaybackExpectation {
+    is_playing: bool,
+    track_id: Option<String>,
+    track_uri: Option<String>,
+    context_uri: Option<String>,
+    match_context_only: bool,
+}
+
+impl PlaybackExpectation {
+    fn playing(playback: Option<&Playback>) -> Self {
+        let track = playback.and_then(|playback| playback.item.as_ref());
+        Self {
+            is_playing: true,
+            track_id: track
+                .map(|track| track.id.clone())
+                .filter(|id| !id.is_empty()),
+            track_uri: track
+                .map(|track| track.uri.clone())
+                .filter(|uri| !uri.is_empty()),
+            context_uri: playback
+                .and_then(|playback| playback.context_uri.clone())
+                .filter(|uri| !uri.is_empty()),
+            match_context_only: false,
+        }
+    }
+
+    fn playing_context(
+        playback: Option<&Playback>,
+        context_uri: &str,
+        first_track: Option<&Track>,
+    ) -> Self {
+        let track = first_track.or_else(|| {
+            playback
+                .filter(|playback| playback.context_uri.as_deref() == Some(context_uri))
+                .and_then(|playback| playback.item.as_ref())
+        });
+        Self {
+            is_playing: true,
+            track_id: track
+                .map(|track| track.id.clone())
+                .filter(|id| !id.is_empty()),
+            track_uri: track
+                .map(|track| track.uri.clone())
+                .filter(|uri| !uri.is_empty()),
+            context_uri: (!context_uri.is_empty()).then(|| context_uri.to_string()),
+            match_context_only: true,
+        }
+    }
+
+    fn matches(&self, playback: &Playback) -> bool {
+        if playback.is_playing != self.is_playing {
+            return false;
+        }
+        let item = playback.item.as_ref();
+        let expects_track = self.track_id.as_deref().is_some_and(|id| !id.is_empty())
+            || self.track_uri.as_deref().is_some_and(|uri| !uri.is_empty());
+        let track_matches = if expects_track {
+            item.is_some_and(|item| {
+                let id_matches = self
+                    .track_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .is_some_and(|expected| !item.id.is_empty() && item.id == expected);
+                let uri_matches = self
+                    .track_uri
+                    .as_deref()
+                    .filter(|uri| !uri.is_empty())
+                    .is_some_and(|expected| !item.uri.is_empty() && item.uri == expected);
+                id_matches || uri_matches
+            })
+        } else {
+            false
+        };
+        let playback_context = playback
+            .context_uri
+            .as_deref()
+            .filter(|uri| !uri.is_empty());
+        let context_matches = self
+            .context_uri
+            .as_deref()
+            .filter(|uri| !uri.is_empty())
+            .is_some_and(|expected_context| {
+                if playback_context.is_some() {
+                    return playback_context == Some(expected_context);
+                }
+                if let Some(album_id) = expected_context.strip_prefix("spotify:album:") {
+                    return item.and_then(|track| track.album_id.as_deref()) == Some(album_id);
+                }
+                false
+            });
+        if self.context_uri.is_some() {
+            if self.match_context_only {
+                if context_matches {
+                    return true;
+                }
+                return playback_context.is_none() && expects_track && track_matches;
+            }
+            if expects_track {
+                return track_matches;
+            }
+            return context_matches;
+        }
+        if expects_track {
+            return track_matches;
+        }
+        if !self.is_playing {
+            return true;
+        }
+        item.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingPlayback {
+    expectation: PlaybackExpectation,
+    expires_at: Instant,
+}
+
+impl PendingPlayback {
+    fn new(expectation: PlaybackExpectation) -> Self {
+        Self {
+            expectation,
+            expires_at: Instant::now() + PLAYBACK_SYNC_TIMEOUT,
+        }
+    }
+}
+
+fn context_type_from_uri(uri: &str) -> Option<String> {
+    uri.strip_prefix("spotify:")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|kind| !kind.is_empty())
+        .map(str::to_string)
+}
+
+fn track_identity_matches(track: &Track, id: &str, uri: &str) -> bool {
+    (!id.is_empty() && track.id == id) || (!uri.is_empty() && track.uri == uri)
 }
 
 #[derive(Debug)]
@@ -108,10 +256,13 @@ struct SpotifyPlugin {
     connected: bool,
     root: RootKind,
     setup_target: RootKind,
+    setup_step: SetupStep,
     setup_field_error: Option<String>,
     nav_stack: Vec<ViewContext>,
     library: LibraryState,
     playback: Option<Playback>,
+    confirmed_track: Option<Track>,
+    pending_playback: Option<PendingPlayback>,
     playing_context: Option<PlayingContext>,
     playlist_cache: HashMap<String, Playlist>,
     played_history: Vec<Track>,
@@ -129,10 +280,13 @@ impl Default for SpotifyPlugin {
             connected: false,
             root: RootKind::Library,
             setup_target: RootKind::Library,
+            setup_step: SetupStep::default(),
             setup_field_error: None,
             nav_stack: Vec::new(),
             library: LibraryState::default(),
             playback: None,
+            confirmed_track: None,
+            pending_playback: None,
             playing_context: None,
             playlist_cache: HashMap::new(),
             played_history: Vec::new(),
@@ -158,6 +312,11 @@ fn normalize_config(config: PluginConfig) -> PluginConfig {
         market: config.market.trim().to_ascii_uppercase(),
         preferred_device: config.preferred_device.trim().to_string(),
     }
+}
+
+fn is_valid_spotify_client_id(client_id: &str) -> bool {
+    let client_id = client_id.trim();
+    client_id.len() == 32 && client_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn error_toast(title: impl Into<String>, message: impl Into<String>) -> Toast {
@@ -273,30 +432,31 @@ fn emit_replace_logged(host: &mut HostClient<'_>, frame: &RenderFrame, label: &s
     }
 }
 
-fn auto_load_page<T, F>(page: &mut Page<T>, mut fetch: F) -> Result<Option<Toast>, ApiError>
+fn append_auto_load_page<T>(page: &mut Page<T>, offset: usize, next_page: Page<T>) {
+    let next_offset = next_page.next_offset.filter(|next| *next > offset);
+    page.items.extend(next_page.items);
+    page.total = next_page.total.max(page.items.len());
+    page.next_offset = next_offset;
+}
+
+fn auto_load_page<'h, T, F, P>(
+    page: &mut Page<T>,
+    host: &mut HostClient<'h>,
+    mut fetch: F,
+    mut on_progress: P,
+) -> Result<Option<Toast>, ApiError>
 where
-    F: FnMut(usize) -> Result<Page<T>, ApiError>,
+    F: FnMut(&mut HostClient<'h>, usize) -> Result<Page<T>, ApiError>,
+    P: FnMut(&Page<T>) -> RenderFrame,
 {
-    let mut pages_fetched = 0;
-    let max_pages = MAX_AUTO_LOAD_ITEMS / api::PAGE_SIZE;
     while let Some(offset) = page.next_offset {
-        if page.items.len() >= MAX_AUTO_LOAD_ITEMS || pages_fetched >= max_pages {
-            break;
-        }
-        match fetch(offset) {
+        match fetch(host, offset) {
             Ok(next_page) => {
-                pages_fetched += 1;
-                let remaining = MAX_AUTO_LOAD_ITEMS.saturating_sub(page.items.len());
-                let capped = next_page.items.len() > remaining;
-                let fresh_items: Vec<T> = next_page.items.into_iter().take(remaining).collect();
-                let added = fresh_items.len();
-                page.items.extend(fresh_items);
-                page.total = next_page.total.max(page.items.len());
-                page.next_offset = if capped {
-                    Some(offset + added)
-                } else {
-                    next_page.next_offset
-                };
+                append_auto_load_page(page, offset, next_page);
+                if page.next_offset.is_some() {
+                    let frame = on_progress(page);
+                    emit_replace_logged(host, &frame, "search progress");
+                }
             }
             Err(error) if error.is_unauthorized() => return Err(error),
             Err(error) => return Ok(Some(toast_for_api_error(&error))),
@@ -456,7 +616,16 @@ impl SpotifyPlugin {
     }
 
     fn show_connection_setup(&mut self, target: RootKind, state: ConnectionState) -> RenderFrame {
-        let frame = self.show_setup(target, None);
+        if state == ConnectionState::Connected {
+            return self.show_account_form(target, None);
+        }
+        self.connected = false;
+        let has_saved_client_id = !self.config.client_id.trim().is_empty();
+        let frame = if has_saved_client_id {
+            self.show_account_form(target, None)
+        } else {
+            self.show_setup_step_one(target)
+        };
         if state == ConnectionState::RefreshFailed {
             frame.with_toast(Toast {
                 title: "Spotify session expired - press Enter to reconnect".to_string(),
@@ -473,7 +642,11 @@ impl SpotifyPlugin {
             RootKind::Library => views::library_root_view_id(&self.library).to_string(),
             RootKind::NowPlaying => VIEW_NOW_PLAYING.to_string(),
             RootKind::Devices => VIEW_DEVICES.to_string(),
-            RootKind::Account => VIEW_ACCOUNT.to_string(),
+            RootKind::Account => match self.setup_step {
+                SetupStep::OpenDashboard => views::VIEW_SETUP_CREATE_APP.to_string(),
+                SetupStep::RedirectUri => views::VIEW_SETUP_REDIRECT_URI.to_string(),
+                SetupStep::Connect => VIEW_ACCOUNT.to_string(),
+            },
         }
     }
 
@@ -486,7 +659,6 @@ impl SpotifyPlugin {
             | ViewContext::TrackDetail { view_id }
             | ViewContext::Playlist { view_id, .. } => view_id.clone(),
             ViewContext::Devices => VIEW_DEVICES.to_string(),
-            ViewContext::SetupGuide => views::VIEW_SETUP_GUIDE.to_string(),
         }
     }
 
@@ -569,15 +741,34 @@ impl SpotifyPlugin {
         self.nav_stack = vec![ViewContext::Root(RootContext { kind })];
     }
 
-    fn show_setup(&mut self, target: RootKind, client_id_error: Option<String>) -> RenderFrame {
+    fn show_setup_step_one(&mut self, target: RootKind) -> RenderFrame {
         self.set_root(RootKind::Account, target);
+        self.setup_step = SetupStep::OpenDashboard;
+        self.setup_field_error = None;
+        RenderFrame::replace(views::build_setup_step_one_view()).clear_status_bar()
+    }
+
+    fn show_setup_step_two(&mut self, target: RootKind) -> RenderFrame {
+        self.set_root(RootKind::Account, target);
+        self.setup_step = SetupStep::RedirectUri;
+        self.setup_field_error = None;
+        RenderFrame::replace(views::build_setup_step_two_view()).clear_status_bar()
+    }
+
+    fn show_account_form(
+        &mut self,
+        target: RootKind,
+        client_id_error: Option<String>,
+    ) -> RenderFrame {
+        self.set_root(RootKind::Account, target);
+        self.setup_step = SetupStep::Connect;
         self.setup_field_error = client_id_error;
-        RenderFrame::replace(views::build_setup_form(
-            &self.config,
-            self.connected,
-            self.setup_field_error.as_deref(),
-        ))
-        .clear_status_bar()
+        let view = if self.connected {
+            views::build_account_form(&self.config, self.setup_field_error.as_deref())
+        } else {
+            views::build_connect_form(&self.config, self.setup_field_error.as_deref())
+        };
+        RenderFrame::replace(view).clear_status_bar()
     }
 
     fn reconnect_target(&self) -> RootKind {
@@ -590,6 +781,8 @@ impl SpotifyPlugin {
     fn clear_session_state(&mut self) {
         self.library = LibraryState::fresh("");
         self.playback = None;
+        self.confirmed_track = None;
+        self.pending_playback = None;
         self.playing_context = None;
         self.playlist_cache.clear();
         self.played_history.clear();
@@ -612,7 +805,7 @@ impl SpotifyPlugin {
         api::clear_user_cache(host);
         self.connected = false;
         self.clear_session_state();
-        let frame = self.show_setup(target, None);
+        let frame = self.show_connection_setup(target, ConnectionState::NotConnected);
         frame
             .with_toast(toast_for_api_error(error))
             .clear_status_bar()
@@ -791,6 +984,8 @@ impl SpotifyPlugin {
             Self::merge_recent_tracks(&self.local_recent, &remote_recent, current_track_id);
 
         self.playback = playback;
+        self.confirmed_track = self.playback.as_ref().and_then(|p| p.item.clone());
+        self.pending_playback = None;
         self.resolve_playing_context(host)?;
         self.library.home = Some(HomeData {
             recently_played: merged_recent,
@@ -937,14 +1132,26 @@ impl SpotifyPlugin {
 
     fn auto_load_albums(&mut self, host: &mut HostClient<'_>) -> Result<Option<Toast>, ApiError> {
         let market = self.config.market.clone();
-        let outcome = {
-            let Some(page) = self.library.albums.as_mut() else {
-                return Ok(None);
-            };
-            auto_load_page(page, |offset| {
-                api::load_albums_page(host, Some(market.as_str()), offset)
-            })
+        let Some(mut page) = self.library.albums.clone() else {
+            return Ok(None);
         };
+        let outcome = auto_load_page(
+            &mut page,
+            host,
+            |host, offset| api::load_albums_page(host, Some(market.as_str()), offset),
+            |page| {
+                let view = views::build_albums_view(
+                    Some(page),
+                    self.library.albums_error.as_deref(),
+                    self.playback.as_ref(),
+                    self.playing_context.as_ref(),
+                )
+                .loading(true)
+                .pagination(false, None);
+                RenderFrame::replace(view)
+            },
+        );
+        self.library.albums = Some(page);
         if let Some(page) = self.library.albums.as_ref() {
             api::cache_write(host, CACHE_ALBUMS, page);
         }
@@ -956,16 +1163,27 @@ impl SpotifyPlugin {
         host: &mut HostClient<'_>,
     ) -> Result<Option<Toast>, ApiError> {
         let market = self.config.market.clone();
-        let outcome = {
-            let Some(page) = self.library.playlists.as_mut() else {
-                return Ok(None);
-            };
-            auto_load_page(page, |offset| {
-                api::load_playlists_page(host, Some(market.as_str()), offset)
-            })
+        let Some(mut page) = self.library.playlists.clone() else {
+            return Ok(None);
         };
-        let cached_playlists = self.library.playlists.clone();
-        if let Some(page) = cached_playlists.as_ref() {
+        let outcome = auto_load_page(
+            &mut page,
+            host,
+            |host, offset| api::load_playlists_page(host, Some(market.as_str()), offset),
+            |page| {
+                let view = views::build_playlists_view(
+                    Some(page),
+                    self.library.playlists_error.as_deref(),
+                    self.playback.as_ref(),
+                    self.playing_context.as_ref(),
+                )
+                .loading(true)
+                .pagination(false, None);
+                RenderFrame::replace(view)
+            },
+        );
+        self.library.playlists = Some(page);
+        if let Some(page) = self.library.playlists.as_ref() {
             api::cache_write(host, CACHE_PLAYLISTS, page);
             for playlist in &page.items {
                 self.playlist_cache
@@ -977,14 +1195,25 @@ impl SpotifyPlugin {
 
     fn auto_load_liked(&mut self, host: &mut HostClient<'_>) -> Result<Option<Toast>, ApiError> {
         let market = self.config.market.clone();
-        let outcome = {
-            let Some(page) = self.library.liked.as_mut() else {
-                return Ok(None);
-            };
-            auto_load_page(page, |offset| {
-                api::load_liked_page(host, Some(market.as_str()), offset)
-            })
+        let Some(mut page) = self.library.liked.clone() else {
+            return Ok(None);
         };
+        let outcome = auto_load_page(
+            &mut page,
+            host,
+            |host, offset| api::load_liked_page(host, Some(market.as_str()), offset),
+            |page| {
+                let view = views::build_liked_view(
+                    Some(page),
+                    self.library.showing_detail,
+                    self.library.liked_error.as_deref(),
+                )
+                .loading(true)
+                .pagination(false, None);
+                RenderFrame::replace(view)
+            },
+        );
+        self.library.liked = Some(page);
         if let Some(page) = self.library.liked.as_ref() {
             api::cache_write(host, CACHE_LIKED, page);
         }
@@ -1010,6 +1239,9 @@ impl SpotifyPlugin {
     ) -> Result<Option<Toast>, ApiError> {
         let Some(ViewContext::Playlist {
             playlist_id,
+            title,
+            uri,
+            image_url,
             tracks,
             next_offset,
             ..
@@ -1018,16 +1250,37 @@ impl SpotifyPlugin {
             return Ok(None);
         };
         let playlist_id = playlist_id.clone();
+        let title = title.clone();
+        let uri = uri.clone();
+        let image_url = image_url.clone();
         let mut page = Page {
             items: tracks.clone(),
             next_offset: *next_offset,
             total: tracks.len(),
         };
         let market = self.config.market.clone();
-        let outcome = auto_load_page(&mut page, |offset| {
-            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
-            spotify.playlist_tracks(&playlist_id, offset, api::PAGE_SIZE)
-        });
+        let outcome = auto_load_page(
+            &mut page,
+            host,
+            |host, offset| {
+                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                spotify.playlist_tracks(&playlist_id, offset, api::PAGE_SIZE)
+            },
+            |page| {
+                let view = views::build_playlist_view(
+                    &playlist_id,
+                    &title,
+                    &uri,
+                    &image_url,
+                    &page.items,
+                    false,
+                    None,
+                    self.playback.as_ref(),
+                )
+                .loading(true);
+                RenderFrame::replace(view)
+            },
+        );
         if let Some(ViewContext::Playlist {
             tracks,
             has_more,
@@ -1061,14 +1314,27 @@ impl SpotifyPlugin {
             total: updated.tracks.len(),
         };
         let market = self.config.market.clone();
-        let outcome = auto_load_page(&mut page, |offset| {
-            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
-            let mut fetched = spotify.album_tracks(&album.id, offset, api::PAGE_SIZE)?;
-            for track in &mut fetched.items {
-                inherit_album_track_metadata(track, &album);
-            }
-            Ok(fetched)
-        });
+        let outcome = auto_load_page(
+            &mut page,
+            host,
+            |host, offset| {
+                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                let mut fetched = spotify.album_tracks(&album.id, offset, api::PAGE_SIZE)?;
+                for track in &mut fetched.items {
+                    inherit_album_track_metadata(track, &album);
+                }
+                Ok(fetched)
+            },
+            |page| {
+                let mut progress = updated.clone();
+                progress.tracks = page.items.clone();
+                progress.next_offset = page.next_offset;
+                let view = views::build_album_tracks_view(&progress, self.playback.as_ref())
+                    .loading(true)
+                    .pagination(false, None);
+                RenderFrame::replace(view)
+            },
+        );
         updated.tracks = page.items;
         updated.next_offset = page.next_offset;
         if let Some(ViewContext::Album { detail, .. }) = self.nav_stack.last_mut() {
@@ -1309,11 +1575,13 @@ impl SpotifyPlugin {
         match result {
             Ok(playback) => {
                 self.playback = playback.filter(|playback| playback.item.is_some());
+                self.confirmed_track = self.playback.as_ref().and_then(|p| p.item.clone());
             }
             Err(error) if error.is_unauthorized() => return Err(error),
             Err(error) => {
                 eprintln!("{PROGRAM_NAME}: could not refresh playback for status bar: {error}");
                 self.playback = None;
+                self.confirmed_track = None;
             }
         }
         self.resolve_playing_context(host)
@@ -1339,6 +1607,101 @@ impl SpotifyPlugin {
         }
     }
 
+    fn active_playback_expectation(&mut self) -> Option<PlaybackExpectation> {
+        if self
+            .pending_playback
+            .as_ref()
+            .is_some_and(|pending| pending.expires_at <= Instant::now())
+        {
+            self.pending_playback = None;
+        }
+        self.pending_playback
+            .as_ref()
+            .map(|pending| pending.expectation.clone())
+    }
+
+    fn cache_playback(&self, host: &mut HostClient<'_>, playback: Option<&Playback>) {
+        let Some(current) = playback.filter(|playback| playback.item.is_some()) else {
+            return;
+        };
+        if let Ok(raw) = serde_json::to_string(current) {
+            let _ = host.cache_set(
+                api::CACHE_LAST_PLAYBACK,
+                raw,
+                api::CACHE_LAST_PLAYBACK_TTL_SECS,
+            );
+        }
+    }
+
+    fn adopt_playback_state(
+        &mut self,
+        host: &mut HostClient<'_>,
+        playback: Option<Playback>,
+    ) -> Result<(), ApiError> {
+        let previous_track = self.confirmed_track.clone();
+        self.cache_playback(host, playback.as_ref());
+        self.playback = playback;
+        if let Some(prev) = previous_track {
+            let current_id = self
+                .playback
+                .as_ref()
+                .and_then(|p| p.item.as_ref())
+                .map(|t| t.id.as_str());
+            if current_id != Some(prev.id.as_str()) {
+                self.record_recent_track(host, prev);
+            }
+        }
+        self.confirmed_track = self.playback.as_ref().and_then(|p| p.item.clone());
+        self.now_playing_error = None;
+        self.resolve_playing_context(host)
+    }
+
+    fn set_optimistic_playback(&mut self, host: &mut HostClient<'_>, playback: Playback) {
+        let previous = self.playback.as_ref().and_then(|p| p.item.clone());
+        let next_id = playback.item.as_ref().map(|track| track.id.as_str());
+        if let Some(previous) = previous
+            && Some(previous.id.as_str()) != next_id
+            && self.confirmed_track.as_ref().is_some_and(|confirmed| {
+                confirmed.id == previous.id && confirmed.uri == previous.uri
+            })
+        {
+            self.record_recent_track(host, previous);
+        }
+        self.playback = Some(playback);
+        self.now_playing_error = None;
+    }
+
+    fn sync_playback_after_play(&mut self, host: &mut HostClient<'_>) -> Result<(), ApiError> {
+        for _ in 0..PLAYBACK_SYNC_ATTEMPTS {
+            #[cfg(not(test))]
+            std::thread::sleep(Duration::from_millis(250));
+            let Some(expectation) = self.active_playback_expectation() else {
+                return Ok(());
+            };
+            let market = self.config.market.clone();
+            let fetched = {
+                let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+                spotify.get_player()
+            };
+            match fetched {
+                Ok(Some(playback)) if expectation.matches(&playback) => {
+                    self.pending_playback = None;
+                    self.adopt_playback_state(host, Some(playback))?;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) if error.is_unauthorized() => {
+                    self.pending_playback = None;
+                    return Err(error);
+                }
+                Err(error) => {
+                    eprintln!("{PROGRAM_NAME}: failed to confirm playback start: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fetch_now_playing_data(&mut self, host: &mut HostClient<'_>) -> Result<(), ApiError> {
         let market = self.config.market.clone();
         let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
@@ -1346,19 +1709,34 @@ impl SpotifyPlugin {
             Ok(value) => value,
             Err(error) if error.is_unauthorized() => return Err(error),
             Err(error) => {
+                if self.active_playback_expectation().is_some() {
+                    self.now_playing_error = None;
+                    return Ok(());
+                }
                 self.playback = None;
+                self.pending_playback = None;
+                self.playing_context = None;
                 self.now_playing_error = Some(error.message);
                 return Ok(());
             }
         };
+        if let Some(expectation) = self.active_playback_expectation() {
+            let confirmed = playback
+                .as_ref()
+                .is_some_and(|playback| expectation.matches(playback));
+            if !confirmed {
+                self.now_playing_error = None;
+                return Ok(());
+            }
+            self.pending_playback = None;
+        }
         if let Some(playback) = playback.filter(|playback| playback.item.is_some()) {
-            self.playback = Some(playback);
-            self.now_playing_error = None;
             drop(spotify);
-            self.resolve_playing_context(host)?;
+            self.adopt_playback_state(host, Some(playback))?;
             return Ok(());
         }
         self.playback = None;
+        self.pending_playback = None;
         self.playing_context = None;
         match spotify.get_devices() {
             Ok(devices) => {
@@ -1376,6 +1754,45 @@ impl SpotifyPlugin {
         Ok(())
     }
 
+    fn now_playing_root_frame(&self) -> RenderFrame {
+        views::apply_status_bar(
+            RenderFrame::replace(views::build_now_playing_view(
+                self.playback.as_ref(),
+                &self.devices,
+                self.now_playing_error.as_deref(),
+            )),
+            self.playback.as_ref(),
+        )
+    }
+
+    fn playback_view_frame(&self) -> RenderFrame {
+        match self.nav_stack.last() {
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::Library,
+            })) => self.library_root_frame(),
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::NowPlaying,
+            })) => self.now_playing_root_frame(),
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::Devices,
+            })) => views::apply_status_bar(
+                RenderFrame::replace(views::build_devices_view(
+                    &self.devices,
+                    &self.config.preferred_device,
+                    self.devices_error.as_deref(),
+                )),
+                self.playback.as_ref(),
+            ),
+            Some(ViewContext::Playlist { .. }) => {
+                views::apply_status_bar(self.playlist_context_frame(), self.playback.as_ref())
+            }
+            Some(ViewContext::Album {
+                detail: Some(_), ..
+            }) => views::apply_status_bar(self.album_context_frame(), self.playback.as_ref()),
+            _ => views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref()),
+        }
+    }
+
     fn reload_now_playing_frame(
         &mut self,
         host: &mut HostClient<'_>,
@@ -1384,14 +1801,7 @@ impl SpotifyPlugin {
         if let Err(error) = self.fetch_now_playing_data(host) {
             return self.reconnect_frame(host, &error);
         }
-        let mut frame = views::apply_status_bar(
-            RenderFrame::replace(views::build_now_playing_view(
-                self.playback.as_ref(),
-                &self.devices,
-                self.now_playing_error.as_deref(),
-            )),
-            self.playback.as_ref(),
-        );
+        let mut frame = self.now_playing_root_frame();
         if let Some(toast) = toast {
             frame = frame.with_toast(toast);
         }
@@ -1399,7 +1809,6 @@ impl SpotifyPlugin {
     }
 
     fn refresh_playback_state(&mut self, host: &mut HostClient<'_>) {
-        let previous_track = self.playback.as_ref().and_then(|p| p.item.clone());
         let market = self.config.market.clone();
         let fetched = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
@@ -1407,28 +1816,16 @@ impl SpotifyPlugin {
         };
         match fetched {
             Ok(playback) => {
-                if let Some(current) = playback.as_ref()
-                    && current.item.is_some()
-                    && let Ok(raw) = serde_json::to_string(current)
-                {
-                    let _ = host.cache_set(
-                        api::CACHE_LAST_PLAYBACK,
-                        raw,
-                        api::CACHE_LAST_PLAYBACK_TTL_SECS,
-                    );
-                }
-                self.playback = playback;
-                if let Some(prev) = previous_track {
-                    let current_id = self
-                        .playback
+                if let Some(expectation) = self.active_playback_expectation() {
+                    let confirmed = playback
                         .as_ref()
-                        .and_then(|p| p.item.as_ref())
-                        .map(|t| t.id.as_str());
-                    if current_id != Some(prev.id.as_str()) {
-                        self.record_recent_track(host, prev);
+                        .is_some_and(|playback| expectation.matches(playback));
+                    if !confirmed {
+                        return;
                     }
+                    self.pending_playback = None;
                 }
-                if let Err(error) = self.resolve_playing_context(host) {
+                if let Err(error) = self.adopt_playback_state(host, playback) {
                     eprintln!("{PROGRAM_NAME}: failed to resolve playing context: {error}");
                 }
             }
@@ -1461,6 +1858,7 @@ impl SpotifyPlugin {
         host: &mut HostClient<'_>,
         previous_track_id: Option<&str>,
     ) {
+        self.pending_playback = None;
         #[cfg(not(test))]
         std::thread::sleep(std::time::Duration::from_millis(250));
         self.refresh_playback_state(host);
@@ -1482,36 +1880,19 @@ impl SpotifyPlugin {
     }
 
     fn after_playback_action(&mut self, host: &mut HostClient<'_>, toast: Toast) -> RenderFrame {
-        let prev_id = self
-            .playback
-            .as_ref()
-            .and_then(|playback| playback.item.as_ref())
-            .map(|track| track.id.clone());
-        let frame = if self.is_now_playing_root() {
-            self.reload_now_playing_frame(host, Some(toast))
-        } else if self.is_library_home_visible() {
-            self.refresh_playback_after_change(host, prev_id.as_deref());
-            self.library_root_frame().with_toast(toast)
-        } else {
-            self.refresh_playback_after_change(host, prev_id.as_deref());
-            RenderFrame::noop().with_toast(toast)
-        };
-        views::apply_status_bar(frame, self.playback.as_ref())
+        if let Err(error) = self.sync_playback_after_play(host) {
+            self.pending_playback = None;
+            return self.reconnect_frame(host, &error);
+        }
+        self.finish_playback_action_without_refetch(host, toast)
     }
 
     fn finish_playback_action_without_refetch(
         &mut self,
-        host: &mut HostClient<'_>,
+        _host: &mut HostClient<'_>,
         toast: Toast,
     ) -> RenderFrame {
-        let frame = if self.is_now_playing_root() {
-            self.reload_now_playing_frame(host, Some(toast))
-        } else if self.is_library_home_visible() {
-            self.library_root_frame().with_toast(toast)
-        } else {
-            RenderFrame::noop().with_toast(toast)
-        };
-        views::apply_status_bar(frame, self.playback.as_ref())
+        self.playback_view_frame().with_toast(toast)
     }
 
     fn open_library(
@@ -1535,6 +1916,8 @@ impl SpotifyPlugin {
         let query = query.trim().to_string();
         self.library = LibraryState::fresh(&query);
         self.playback = None;
+        self.confirmed_track = None;
+        self.pending_playback = None;
         self.playing_context = None;
         self.set_root(RootKind::Library, RootKind::Library);
         self.setup_field_error = None;
@@ -1589,6 +1972,8 @@ impl SpotifyPlugin {
     fn open_now_playing_connected(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         self.library = LibraryState::fresh("");
         self.playback = None;
+        self.confirmed_track = None;
+        self.pending_playback = None;
         self.playing_context = None;
         self.devices.clear();
         self.devices_error = None;
@@ -1886,6 +2271,193 @@ impl SpotifyPlugin {
         frame
     }
 
+    fn find_track_for_play(&self, payload: &Value) -> Option<Track> {
+        if let Some(track) = payload
+            .get("track")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<Track>(value).ok())
+        {
+            return Some(track);
+        }
+        let id = payload_text(payload, "id");
+        let uri = payload_text(payload, "uri");
+        if !id.is_empty() || !uri.is_empty() {
+            let mut candidates: Vec<&Track> = Vec::new();
+            if let Some(track) = self
+                .playback
+                .as_ref()
+                .and_then(|playback| playback.item.as_ref())
+            {
+                candidates.push(track);
+            }
+            if let Some(home) = self.library.home.as_ref() {
+                candidates.extend(home.recently_played.iter());
+                candidates.extend(home.top_tracks.iter());
+            }
+            if let Some(search) = self.library.search.as_ref() {
+                candidates.extend(search.tracks.iter());
+            }
+            if let Some(liked) = self.library.liked.as_ref() {
+                candidates.extend(liked.items.iter());
+            }
+            for context in self.nav_stack.iter().rev() {
+                match context {
+                    ViewContext::Playlist { tracks, .. } => candidates.extend(tracks.iter()),
+                    ViewContext::Album {
+                        detail: Some(detail),
+                        ..
+                    } => candidates.extend(detail.tracks.iter()),
+                    _ => {}
+                }
+            }
+            candidates.extend(self.local_recent.iter());
+            candidates.extend(self.played_history.iter());
+            if let Some(track) = candidates
+                .into_iter()
+                .find(|track| track_identity_matches(track, id, uri))
+            {
+                return Some(track.clone());
+            }
+        }
+        let title = {
+            let title = payload_text(payload, "title");
+            if title.is_empty() {
+                payload_text(payload, "name")
+            } else {
+                title
+            }
+        };
+        let id = if id.is_empty() {
+            id_from_spotify_uri(uri).unwrap_or_default()
+        } else {
+            id.to_string()
+        };
+        if id.is_empty() && uri.is_empty() {
+            return None;
+        }
+        let is_episode = payload
+            .get("is_episode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let track_uri = if !uri.is_empty() {
+            uri.to_string()
+        } else {
+            format!(
+                "spotify:{}:{}",
+                if is_episode { "episode" } else { "track" },
+                id
+            )
+        };
+        let image_url = payload_text(payload, "image_url");
+        Some(Track {
+            id,
+            name: if title.is_empty() {
+                "Unknown Track".to_string()
+            } else {
+                title.to_string()
+            },
+            uri: track_uri,
+            image_url: (!image_url.is_empty()).then(|| image_url.to_string()),
+            is_episode,
+            ..Track::default()
+        })
+    }
+
+    fn context_first_track(&self, kind: &str, id: &str, context_uri: &str) -> Option<Track> {
+        for context in self.nav_stack.iter().rev() {
+            match (kind, context) {
+                (
+                    "playlist",
+                    ViewContext::Playlist {
+                        playlist_id,
+                        uri,
+                        tracks,
+                        ..
+                    },
+                ) if playlist_id == id || uri == context_uri || playlist_id == context_uri => {
+                    if let Some(track) = tracks.first() {
+                        return Some(track.clone());
+                    }
+                }
+                (
+                    "album",
+                    ViewContext::Album {
+                        detail: Some(detail),
+                        ..
+                    },
+                ) if detail.album.id == id
+                    || detail.album.spotify_uri() == context_uri
+                    || detail.album.id == context_uri =>
+                {
+                    if let Some(track) = detail.tracks.first() {
+                        return Some(track.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn optimistic_playback_for_track(&self, track: Track, context_uri: Option<&str>) -> Playback {
+        let mut playback = self.playback.clone().unwrap_or_default();
+        playback.is_playing = true;
+        playback.progress_ms = 0;
+        playback.item = Some(track);
+        if let Some(context_uri) = context_uri.filter(|uri| !uri.is_empty()) {
+            playback.context_uri = Some(context_uri.to_string());
+            playback.context_type = context_type_from_uri(context_uri);
+        } else {
+            playback.context_uri = None;
+            playback.context_type = None;
+        }
+        playback
+    }
+
+    fn optimistic_playback_for_context(
+        &self,
+        kind: &str,
+        id: &str,
+        context_uri: &str,
+        first_track: Option<Track>,
+    ) -> Playback {
+        let existing_matches = self.playback.as_ref().is_some_and(|existing| {
+            match existing
+                .context_uri
+                .as_deref()
+                .filter(|uri| !uri.is_empty())
+            {
+                Some(existing_context) => existing_context == context_uri,
+                None => {
+                    self.playing_context.as_ref().is_some_and(|context| {
+                        (kind.eq_ignore_ascii_case("playlist")
+                            && context.is_playlist()
+                            && context.id == id)
+                            || (kind.eq_ignore_ascii_case("album")
+                                && context.is_album()
+                                && context.id == id)
+                    }) || (kind.eq_ignore_ascii_case("album")
+                        && existing
+                            .item
+                            .as_ref()
+                            .and_then(|track| track.album_id.as_deref())
+                            == Some(id))
+                }
+            }
+        });
+        let mut playback = self.playback.clone().unwrap_or_default();
+        playback.is_playing = true;
+        playback.progress_ms = 0;
+        playback.context_type = Some(kind.to_string());
+        playback.context_uri = Some(context_uri.to_string());
+        if let Some(track) = first_track {
+            playback.item = Some(track);
+        } else if !existing_matches {
+            playback.item = None;
+        }
+        playback
+    }
+
     fn handle_play_track(&mut self, host: &mut HostClient<'_>, payload: &Value) -> RenderFrame {
         let uri = payload_text(payload, "uri").to_string();
         if uri.is_empty() {
@@ -1913,6 +2485,23 @@ impl SpotifyPlugin {
         match result {
             Ok(outcome) => {
                 let toast = playback_started_toast(&outcome, payload_text(payload, "title"));
+                let context_uri = Some(payload_text(payload, "context_uri"))
+                    .filter(|uri| !uri.is_empty())
+                    .map(str::to_string);
+                if let Some(track) = self.find_track_for_play(payload) {
+                    let playback =
+                        self.optimistic_playback_for_track(track, context_uri.as_deref());
+                    let expectation = PlaybackExpectation::playing(Some(&playback));
+                    self.set_optimistic_playback(host, playback);
+                    self.pending_playback = Some(PendingPlayback::new(expectation));
+                    if let Err(error) = self.resolve_playing_context(host) {
+                        eprintln!(
+                            "{PROGRAM_NAME}: failed to resolve optimistic playing context: {error}"
+                        );
+                    }
+                } else {
+                    self.pending_playback = None;
+                }
                 self.after_playback_action(host, toast)
             }
             Err(error) => self.action_error_frame(host, &error),
@@ -1954,14 +2543,39 @@ impl SpotifyPlugin {
         match result {
             Ok(outcome) => {
                 let title = payload_text(payload, "title");
+                let image_url = payload_text(payload, "image_url");
                 if kind == "playlist" {
-                    self.remember_playlist(
-                        id,
-                        title,
-                        &context_uri,
-                        payload_text(payload, "image_url"),
-                    );
+                    self.remember_playlist(id, title, &context_uri, image_url);
                 }
+                let first_track = self.context_first_track(kind, id, &context_uri);
+                let playback = self.optimistic_playback_for_context(
+                    kind,
+                    id,
+                    &context_uri,
+                    first_track.clone(),
+                );
+                let expectation = PlaybackExpectation::playing_context(
+                    Some(&playback),
+                    &context_uri,
+                    first_track.as_ref(),
+                );
+                self.set_optimistic_playback(host, playback);
+                self.playing_context = Some(PlayingContext {
+                    kind: kind.to_string(),
+                    id: id.to_string(),
+                    uri: context_uri.clone(),
+                    title: if title.is_empty() {
+                        if kind == "playlist" {
+                            "Playlist".to_string()
+                        } else {
+                            "Album".to_string()
+                        }
+                    } else {
+                        title.to_string()
+                    },
+                    image_url: (!image_url.is_empty()).then(|| image_url.to_string()),
+                });
+                self.pending_playback = Some(PendingPlayback::new(expectation));
                 let message = match outcome.device_name.as_deref() {
                     Some(device) => format!("Playing {label} on {device}"),
                     None if !title.is_empty() => format!("Playing {title}"),
@@ -2021,6 +2635,7 @@ impl SpotifyPlugin {
             };
             return Some(match result {
                 Ok(_) => {
+                    self.pending_playback = None;
                     if let Some(playback) = self.playback.as_mut() {
                         playback.is_playing = true;
                         playback.progress_ms = 0;
@@ -2116,6 +2731,7 @@ impl SpotifyPlugin {
                 };
                 return Some(match result {
                     Ok(_) => {
+                        self.pending_playback = None;
                         if let Some(playback) = self.playback.as_mut() {
                             playback.is_playing = true;
                             playback.progress_ms = 0;
@@ -2144,6 +2760,7 @@ impl SpotifyPlugin {
         };
         Some(match result {
             Ok(_) => {
+                self.pending_playback = None;
                 self.record_played_track(current.clone());
                 if let Some(playback) = self.playback.as_mut() {
                     playback.item = Some(next_track.clone());
@@ -2151,6 +2768,7 @@ impl SpotifyPlugin {
                     playback.progress_ms = 0;
                     playback.context_uri = None;
                 }
+                self.confirmed_track = Some(next_track.clone());
                 self.record_recent_track(host, current.clone());
                 self.playing_context = None;
                 self.finish_playback_action_without_refetch(
@@ -2314,12 +2932,14 @@ impl SpotifyPlugin {
                         };
                         return match play_result {
                             Ok(_) => {
+                                self.pending_playback = None;
                                 if let Some(playback) = self.playback.as_mut() {
                                     playback.item = Some(prev_track.clone());
                                     playback.is_playing = true;
                                     playback.progress_ms = 0;
                                     playback.context_uri = None;
                                 }
+                                self.confirmed_track = Some(prev_track.clone());
                                 if let Some(current) = before_track.as_ref() {
                                     self.record_recent_track(host, current.clone());
                                 }
@@ -2368,12 +2988,14 @@ impl SpotifyPlugin {
                     };
                     return match play_result {
                         Ok(_) => {
+                            self.pending_playback = None;
                             if let Some(playback) = self.playback.as_mut() {
                                 playback.item = Some(prev_track.clone());
                                 playback.is_playing = true;
                                 playback.progress_ms = 0;
                                 playback.context_uri = None;
                             }
+                            self.confirmed_track = Some(prev_track.clone());
                             self.playing_context = None;
                             self.finish_playback_action_without_refetch(
                                 host,
@@ -2419,7 +3041,13 @@ impl SpotifyPlugin {
             spotify.get_player()
         };
         if let Ok(Some(playback)) = fresh {
-            self.playback = Some(playback);
+            let can_adopt = self
+                .active_playback_expectation()
+                .is_none_or(|expectation| expectation.matches(&playback));
+            if can_adopt {
+                self.pending_playback = None;
+                self.playback = Some(playback);
+            }
         }
         let current_progress = self.playback.as_ref().map(|p| p.progress_ms).unwrap_or(0);
         let duration_ms = self
@@ -2459,14 +3087,13 @@ impl SpotifyPlugin {
 
     fn handle_status_bar_elapsed_end(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         self.refresh_playback_state(host);
-        let frame = if self.is_now_playing_root() {
-            self.reload_now_playing_frame(host, None)
+        if self.is_now_playing_root() {
+            self.now_playing_root_frame()
         } else if self.is_library_home_visible() {
             self.library_root_frame()
         } else {
-            RenderFrame::noop()
-        };
-        views::apply_status_bar(frame, self.playback.as_ref())
+            views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref())
+        }
     }
 
     fn handle_adjust_volume(&mut self, host: &mut HostClient<'_>, delta: i32) -> RenderFrame {
@@ -2477,7 +3104,10 @@ impl SpotifyPlugin {
             match spotify.get_player() {
                 Ok(Some(player)) => {
                     let vol = player.device.as_ref().and_then(|d| d.volume_percent);
-                    (Some(player), Ok(vol))
+                    let can_adopt = self
+                        .active_playback_expectation()
+                        .is_none_or(|expectation| expectation.matches(&player));
+                    (can_adopt.then_some(player), Ok(vol))
                 }
                 Ok(None) => match spotify.get_devices() {
                     Ok(devices) => {
@@ -2520,6 +3150,7 @@ impl SpotifyPlugin {
                         device.volume_percent = Some(next_vol);
                     }
                     self.playback = Some(player);
+                    self.pending_playback = None;
                 } else if let Some(playback) = self.playback.as_mut()
                     && let Some(device) = playback.device.as_mut()
                 {
@@ -2567,17 +3198,66 @@ impl SpotifyPlugin {
         }
     }
 
+    fn merge_toggle_playback(
+        &self,
+        fresh: Option<Playback>,
+        expectation: Option<&PlaybackExpectation>,
+    ) -> Option<Playback> {
+        if let Some(expectation) = expectation
+            && let Some(previous) = self.playback.clone()
+            && fresh
+                .as_ref()
+                .is_none_or(|fresh| !expectation.matches(fresh))
+        {
+            return Some(previous);
+        }
+        match fresh {
+            Some(mut fresh) => {
+                if let Some(previous) = self.playback.clone() {
+                    if fresh.item.is_none() {
+                        fresh.item = previous.item;
+                        if fresh.context_uri.is_none() {
+                            fresh.context_uri = previous.context_uri;
+                            fresh.context_type = previous.context_type;
+                        }
+                        if fresh.progress_ms == 0 {
+                            fresh.progress_ms = previous.progress_ms;
+                        }
+                    }
+                    if fresh.device.is_none() {
+                        fresh.device = previous.device;
+                    }
+                }
+                Some(fresh)
+            }
+            None => self.playback.clone(),
+        }
+    }
+
     fn handle_toggle_playback(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         let preferred = self.config.preferred_device.clone();
         let market = self.config.market.clone();
+        let pending_expectation = self.active_playback_expectation();
         let result = {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
             match spotify.get_player() {
                 Ok(playback) => {
-                    let was_playing = playback
-                        .as_ref()
-                        .map(|playback| playback.is_playing)
-                        .unwrap_or(false);
+                    let fresh_matches_expectation =
+                        pending_expectation.as_ref().is_none_or(|exp| {
+                            playback.as_ref().is_some_and(|fresh| exp.matches(fresh))
+                        });
+                    let was_playing = if pending_expectation.is_some() && !fresh_matches_expectation
+                    {
+                        self.playback
+                            .as_ref()
+                            .map(|playback| playback.is_playing)
+                            .unwrap_or(false)
+                    } else {
+                        playback
+                            .as_ref()
+                            .map(|playback| playback.is_playing)
+                            .unwrap_or(false)
+                    };
                     if was_playing {
                         connect::pause_with_recovery(&mut spotify, &preferred)
                             .map(|outcome| (true, playback, outcome))
@@ -2591,11 +3271,28 @@ impl SpotifyPlugin {
         };
         match result {
             Ok((was_playing, fresh_playback, outcome)) => {
-                if let Some(mut fresh) = fresh_playback {
-                    fresh.is_playing = !was_playing;
-                    self.playback = Some(fresh);
-                } else if !was_playing {
-                    self.refresh_playback_after_change(host, None);
+                let playback =
+                    self.merge_toggle_playback(fresh_playback, pending_expectation.as_ref());
+                if was_playing {
+                    self.pending_playback = None;
+                    if let Some(mut playback) = playback {
+                        playback.is_playing = false;
+                        self.set_optimistic_playback(host, playback);
+                    }
+                } else {
+                    if let Some(mut playback) = playback {
+                        playback.is_playing = true;
+                        let expectation = PlaybackExpectation::playing(Some(&playback));
+                        self.set_optimistic_playback(host, playback);
+                        self.pending_playback = Some(PendingPlayback::new(expectation));
+                    } else {
+                        self.pending_playback =
+                            Some(PendingPlayback::new(PlaybackExpectation::playing(None)));
+                    }
+                    if let Err(error) = self.sync_playback_after_play(host) {
+                        self.pending_playback = None;
+                        return self.reconnect_frame(host, &error);
+                    }
                 }
                 let toast = if was_playing {
                     playback_paused_toast(&outcome)
@@ -2901,7 +3598,7 @@ impl SpotifyPlugin {
         match host.oauth_delete("spotify") {
             Ok(true) => {}
             Ok(false) => {
-                let form = self.show_setup(target, None);
+                let form = self.show_account_form(target, None);
                 return form.with_toast(error_toast(
                     "Could not disconnect Spotify",
                     "Spotify did not confirm that stored tokens were removed.",
@@ -2909,7 +3606,7 @@ impl SpotifyPlugin {
             }
             Err(error) => {
                 eprintln!("{PROGRAM_NAME}: failed to delete Spotify tokens: {error}");
-                let form = self.show_setup(target, None);
+                let form = self.show_account_form(target, None);
                 return form.with_toast(error_toast(
                     "Could not disconnect Spotify",
                     error.to_string(),
@@ -2920,7 +3617,7 @@ impl SpotifyPlugin {
         let _ = host.index_replace(Vec::new());
         self.connected = false;
         self.clear_session_state();
-        let frame = self.show_setup(RootKind::Account, None);
+        let frame = self.show_connection_setup(RootKind::Account, ConnectionState::NotConnected);
         frame
             .with_toast(success_toast(
                 "Disconnected from Spotify",
@@ -3504,7 +4201,7 @@ impl Plugin for SpotifyPlugin {
                     return Ok(self.reconnect_frame(host, &error));
                 }
                 let mut partial_error_toast = None;
-                if raw_nonempty && params.view_id == tab.view_id() {
+                if raw_nonempty {
                     match self.auto_load_tab(host, tab) {
                         Ok(toast) => partial_error_toast = toast,
                         Err(error) => return Ok(self.reconnect_frame(host, &error)),
@@ -3617,10 +4314,12 @@ impl Plugin for SpotifyPlugin {
             "refresh-devices" => self.handle_refresh_devices(host),
             "transfer-device" => self.handle_transfer_device(host, payload),
             "set-preferred-device" => self.handle_set_preferred_device(host, payload),
-            "setup-guide" => {
-                self.nav_stack.push(ViewContext::SetupGuide);
-                RenderFrame::push(views::build_setup_guide_view())
+            "setup-next" => self.show_setup_step_two(self.setup_target),
+            "setup-connect" | "already-have-client-id" => {
+                self.show_account_form(self.setup_target, None)
             }
+            "back-to-step-1" => self.show_setup_step_one(self.setup_target),
+            "back-to-step-2" => self.show_setup_step_two(self.setup_target),
             "disconnect" => self.handle_disconnect(host),
             _ => RenderFrame::noop(),
         };
@@ -3632,6 +4331,49 @@ impl Plugin for SpotifyPlugin {
         params: FormSubmittedParams,
         host: &mut HostClient<'_>,
     ) -> Result<RenderFrame, SdkError> {
+        if !self.connected {
+            match self.setup_step {
+                SetupStep::OpenDashboard => {
+                    let opened = host.open_uri(views::SETUP_DASHBOARD_URL).unwrap_or(false);
+                    let frame = self.show_setup_step_two(self.setup_target);
+                    let toast = if opened {
+                        success_toast(
+                            "Spotify Developer Dashboard opened",
+                            "Next, add the Redirect URI to your Spotify app.",
+                        )
+                    } else {
+                        error_toast(
+                            "Could not open the dashboard",
+                            format!(
+                                "Open {} manually, then continue to Step 2.",
+                                views::SETUP_DASHBOARD_URL
+                            ),
+                        )
+                    };
+                    return Ok(frame.with_toast(toast));
+                }
+                SetupStep::RedirectUri => {
+                    let copied = host
+                        .clipboard_copy(views::SETUP_REDIRECT_URI, false)
+                        .unwrap_or(false);
+                    let frame = self.show_setup_step_two(self.setup_target);
+                    let toast = if copied {
+                        success_toast(
+                            "Redirect URI copied",
+                            "Paste it under Redirect URIs in your Spotify app settings, then select Next: Enter Client ID.",
+                        )
+                    } else {
+                        error_toast(
+                            "Could not copy Redirect URI",
+                            format!("Copy {} manually.", views::SETUP_REDIRECT_URI),
+                        )
+                    };
+                    return Ok(frame.with_toast(toast));
+                }
+                SetupStep::Connect => {}
+            }
+        }
+
         let value = |key: &str| {
             params
                 .values
@@ -3642,17 +4384,41 @@ impl Plugin for SpotifyPlugin {
                 .to_string()
         };
         let client_id = value("client_id");
-        let preferred_device = value("preferred_device");
-        let market = value("market").to_ascii_uppercase();
+        let preferred_device = params
+            .values
+            .get("preferred_device")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|| self.config.preferred_device.clone());
+        let market = params
+            .values
+            .get("market")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| self.config.market.clone());
 
         if client_id.is_empty() {
-            let form = self.show_setup(
+            let form = self.show_account_form(
                 self.setup_target,
                 Some("Enter your Spotify app Client ID to continue.".to_string()),
             );
             return Ok(form.with_toast(error_toast(
                 "Spotify Client ID required",
                 "Enter your Spotify app Client ID to connect.",
+            )));
+        }
+
+        if !is_valid_spotify_client_id(&client_id) {
+            let form = self.show_account_form(
+                self.setup_target,
+                Some(
+                    "Enter a valid 32-character Spotify Client ID from your app settings."
+                        .to_string(),
+                ),
+            );
+            return Ok(form.with_toast(error_toast(
+                "Invalid Spotify Client ID",
+                "Spotify Client IDs are 32 hexadecimal characters. Copy the Client ID from your Spotify app settings.",
             )));
         }
 
@@ -3664,7 +4430,7 @@ impl Plugin for SpotifyPlugin {
         self.config = new_config.clone();
         self.setup_field_error = None;
         if let Err(error) = save_settings(host, &self.config) {
-            let form = self.show_setup(self.setup_target, None);
+            let form = self.show_account_form(self.setup_target, None);
             return Ok(form.with_toast(error_toast(
                 "Could not save Spotify settings",
                 error.to_string(),
@@ -3702,14 +4468,14 @@ impl Plugin for SpotifyPlugin {
                 Ok(frame)
             }
             Ok(_) => {
-                let form = self.show_setup(self.setup_target, None);
+                let form = self.show_account_form(self.setup_target, None);
                 Ok(form.with_toast(error_toast(
                     "Spotify connection failed",
                     "Spotify did not return an access token. Check the Client ID and redirect URI, then try again.",
                 )))
             }
             Err(error) => {
-                let form = self.show_setup(self.setup_target, None);
+                let form = self.show_account_form(self.setup_target, None);
                 Ok(form.with_toast(error_toast("Spotify connection failed", error.to_string())))
             }
         }
