@@ -985,6 +985,30 @@ fn playback_with_context(playing: bool, context_type: &str, context_uri: &str) -
     playback
 }
 
+fn seed_context_cache(
+    fake: &mut FakeHost,
+    context_uri: &str,
+    context_type: &str,
+    tracks: Vec<Track>,
+    total: usize,
+) {
+    let entry = crate::model::CachedContextTracks::from_page(
+        context_uri,
+        context_type,
+        &Page {
+            items: tracks,
+            next_offset: None,
+            total,
+        },
+    );
+    let mut cache = crate::model::ContextTrackCache::default();
+    cache.entries.insert(entry.context_uri.clone(), entry);
+    fake.cache.insert(
+        api::CACHE_CONTEXT_TRACKS.to_string(),
+        serde_json::to_string(&cache).unwrap(),
+    );
+}
+
 fn search_results_fixture() -> Value {
     let tracks: Vec<Value> = ["Track One", "Track Two", "Track Three", "Track Four"]
         .iter()
@@ -3866,6 +3890,7 @@ fn status_playback(
             is_episode: false,
             track_number: 1,
             playlist_position: None,
+            context_uri: None,
         }),
         context_type: None,
         context_uri: None,
@@ -4199,6 +4224,7 @@ fn home_now_playing_shows_playing_playlist_row_and_caches_metadata() {
 fn home_now_playing_shows_album_context_without_extra_api_calls() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
+    seed_context_cache(&mut fake, "spotify:album:album-1", "album", Vec::new(), 0);
     fake.respond_json_path(
         "GET",
         "/v1/me/player",
@@ -4846,6 +4872,20 @@ fn searching_in_playlist_auto_loads_remaining_pages() {
             spotify_url("/v1/playlists/playlist-1/items?limit=50&offset=50")
         )]
     );
+    let cache: crate::model::ContextTrackCache = serde_json::from_str(
+        harness
+            .fake
+            .cache
+            .get(api::CACHE_CONTEXT_TRACKS)
+            .expect("context track cache"),
+    )
+    .unwrap();
+    let cached = cache
+        .entries
+        .get("spotify:playlist:playlist-1")
+        .expect("cached playlist");
+    assert!(cached.complete);
+    assert_eq!(cached.tracks.len(), 51);
 }
 
 #[test]
@@ -5886,11 +5926,13 @@ fn launch_probes_currently_playing_and_online_soloist_for_paused_song() {
 }
 
 #[test]
-fn first_play_from_launch_fallback_stays_playing_when_player_reports_204() {
+fn first_play_from_launch_paused_probe_stays_playing_when_player_reports_204() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
     fake.respond_status_path("GET", "/v1/me/player", 204);
-    fake.respond_status_path("GET", "/v1/me/player/currently-playing", 204);
+    let mut paused = playback_value(false);
+    paused["progress_ms"] = json!(169_000);
+    fake.respond_json_path("GET", "/v1/me/player/currently-playing", paused);
     fake.respond_json_path(
         "GET",
         "/v1/me/player/recently-played?limit=10",
@@ -5905,11 +5947,6 @@ fn first_play_from_launch_fallback_stays_playing_when_player_reports_204() {
         "GET",
         "/v1/me/player/devices",
         devices_body(vec![soloist_device(false)]),
-    );
-    let cached = status_playback(false, 234_000, 169_000, None);
-    fake.cache.insert(
-        api::CACHE_LAST_PLAYBACK.to_string(),
-        serde_json::to_string(&cached).unwrap(),
     );
     fake.respond_status_path("PUT", "/v1/me/player/play", 204);
 
@@ -6759,6 +6796,7 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
 fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
+    seed_context_cache(&mut fake, "spotify:album:album-1", "album", Vec::new(), 0);
     fake.respond_json_path(
         "GET",
         "/v1/me/player",
@@ -7434,6 +7472,402 @@ fn play_track_in_playlist_uses_uri_offset_and_falls_back_for_local() {
             "offset": { "position": 7 }
         })
     );
+}
+
+#[test]
+fn opening_library_warms_all_playing_playlist_pages() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "playlist", "spotify:playlist:vibes"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/vibes?fields=id,name,uri,images,owner(display_name)",
+        json!({
+            "id": "vibes",
+            "name": "vibes",
+            "uri": "spotify:playlist:vibes",
+            "images": []
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/vibes/items?limit=50&offset=0",
+        json!({
+            "items": [{ "item": track_1() }],
+            "next": "https://api.spotify.com/v1/playlists/vibes/items?offset=1&limit=50",
+            "total": 2
+        }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/vibes/items?limit=50&offset=1",
+        json!({
+            "items": [{
+                "item": {
+                    "id": "bixby-1",
+                    "name": "Bixby",
+                    "uri": "spotify:track:bixby-1",
+                    "artists": [{ "name": "Bixby" }],
+                    "type": "track"
+                }
+            }],
+            "next": null,
+            "total": 2
+        }),
+    );
+
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let cache: crate::model::ContextTrackCache = serde_json::from_str(
+        harness
+            .fake
+            .cache
+            .get(api::CACHE_CONTEXT_TRACKS)
+            .expect("warm context cache"),
+    )
+    .unwrap();
+    let cached = cache
+        .entries
+        .get("spotify:playlist:vibes")
+        .expect("warmed vibes playlist");
+    assert!(cached.complete);
+    assert_eq!(cached.tracks.len(), 2);
+    assert!(cached.tracks.iter().any(|track| track.name == "Bixby"));
+
+    harness.clear_captures();
+    harness.open("library", "", json!({}));
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| !request.url.contains("/v1/playlists/vibes/items"))
+    );
+}
+
+#[test]
+fn cached_playlist_reopen_and_search_avoid_tracklist_requests() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let bixby = Track {
+        id: "bixby-1".to_string(),
+        name: "Bixby".to_string(),
+        uri: "spotify:track:bixby-1".to_string(),
+        artists: vec!["Bixby".to_string()],
+        ..Track::default()
+    };
+    let other = Track {
+        id: "other-1".to_string(),
+        name: "Other Song".to_string(),
+        uri: "spotify:track:other-1".to_string(),
+        ..Track::default()
+    };
+    let entry = crate::model::CachedContextTracks::from_page(
+        "spotify:playlist:vibes",
+        "playlist",
+        &Page {
+            items: vec![bixby, other],
+            next_offset: None,
+            total: 2,
+        },
+    );
+    let mut cache = crate::model::ContextTrackCache::default();
+    cache.entries.insert(entry.context_uri.clone(), entry);
+    fake.cache.insert(
+        api::CACHE_CONTEXT_TRACKS.to_string(),
+        serde_json::to_string(&cache).unwrap(),
+    );
+
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness.clear_captures();
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing-context",
+        "open-playlist",
+        json!({
+            "id": "vibes",
+            "title": "vibes",
+            "uri": "spotify:playlist:vibes",
+            "image_url": ""
+        }),
+    );
+    let list = expect_list(&pushed);
+    assert_eq!(list.sections[0].items.len(), 2);
+    assert!(
+        harness
+            .fake
+            .http_requests
+            .iter()
+            .all(|request| !request.url.contains("/v1/playlists/vibes/items"))
+    );
+
+    harness.clear_captures();
+    let filtered = harness.search_changed("library", "playlist-vibes", "Bixby", None);
+    assert_eq!(filtered.nav, NavDirective::Noop);
+    assert!(harness.fake.http_requests.is_empty());
+}
+
+#[test]
+fn global_search_renders_cached_tracks_before_remote_results() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(false));
+    let cached_track = Track {
+        id: "bixby-1".to_string(),
+        name: "Bixby".to_string(),
+        uri: "spotify:track:bixby-1".to_string(),
+        artists: vec!["Bixby".to_string()],
+        ..Track::default()
+    };
+    let entry = crate::model::CachedContextTracks::from_page(
+        "spotify:playlist:vibes",
+        "playlist",
+        &Page {
+            items: vec![cached_track],
+            next_offset: None,
+            total: 1,
+        },
+    );
+    let mut cache = crate::model::ContextTrackCache::default();
+    cache.entries.insert(entry.context_uri.clone(), entry);
+    fake.cache.insert(
+        api::CACHE_CONTEXT_TRACKS.to_string(),
+        serde_json::to_string(&cache).unwrap(),
+    );
+    let bixby_remote = json!({
+        "id": "bixby-1",
+        "name": "Bixby",
+        "uri": "spotify:track:bixby-1",
+        "duration_ms": 180000,
+        "artists": [{ "name": "Bixby" }],
+        "type": "track"
+    });
+    fake.respond_json_path(
+        "GET",
+        "/v1/search?q=Bixby&type=track,album,artist,playlist&limit=8",
+        json!({ "tracks": { "items": [bixby_remote, track_1()] } }),
+    );
+
+    let mut harness = initialized(fake);
+    let frame = harness.open("library", "Bixby", json!({}));
+    let cached_frame_visible = harness.rendered().iter().any(|frame| {
+        matches!(
+            frame.view.as_ref(),
+            Some(View::List(list))
+                if list.sections.iter().flat_map(|section| section.items.iter()).any(|item| {
+                    item.title.as_str() == "Bixby"
+                })
+        )
+    });
+    assert!(cached_frame_visible);
+
+    let list = expect_list(&frame);
+    let titles: Vec<&str> = list
+        .sections
+        .iter()
+        .flat_map(|section| section.items.iter())
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(titles.iter().filter(|title| **title == "Bixby").count(), 1);
+    assert!(titles.contains(&"Midnight City"));
+    let bixby_item = list
+        .sections
+        .iter()
+        .flat_map(|section| section.items.iter())
+        .find(|item| item.title.as_str() == "Bixby")
+        .expect("cached Bixby item");
+    let play_action = item_actions(bixby_item)
+        .into_iter()
+        .find(|action| action.id == "play-track")
+        .expect("play cached track");
+    let payload = callback_payload(play_action);
+    assert_eq!(payload["context_uri"], json!("spotify:playlist:vibes"));
+    assert_eq!(payload["uri"], json!("spotify:track:bixby-1"));
+}
+
+#[test]
+fn live_playback_clears_legacy_playback_cache() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.cache.insert(
+        api::CACHE_LAST_PLAYBACK.to_string(),
+        serde_json::to_string(&status_playback(true, 234_000, 1000, None)).unwrap(),
+    );
+
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let (_, result, fake) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!fake.cache.contains_key(api::CACHE_LAST_PLAYBACK));
+}
+
+#[test]
+fn idle_library_reopen_ignores_and_deletes_stale_playback_cache() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("GET", "/v1/me/player", 204);
+    fake.respond_status_path("GET", "/v1/me/player/currently-playing", 204);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![soloist_device(false)]),
+    );
+    let cached = status_playback(false, 234_000, 169_000, None);
+    fake.cache.insert(
+        api::CACHE_LAST_PLAYBACK.to_string(),
+        serde_json::to_string(&cached).unwrap(),
+    );
+
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    assert!(matches!(home.status_bar, Some(StatusBarUpdate::Clear)));
+    let (_, result, fake) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!fake.cache.contains_key(api::CACHE_LAST_PLAYBACK));
+}
+
+#[test]
+fn idle_now_playing_refresh_clears_confirmed_track_and_cache() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("now-playing", "", json!({}));
+
+    harness
+        .fake
+        .respond_status_path("GET", "/v1/me/player", 204);
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player/devices", json!({ "devices": [] }));
+    let refreshed = harness.action(
+        "now-playing",
+        VIEW_NOW_PLAYING,
+        "refresh-now-playing",
+        "refresh-now-playing",
+        json!({}),
+    );
+    assert!(matches!(refreshed.status_bar, Some(StatusBarUpdate::Clear)));
+
+    let (_, result, fake) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!fake.cache.contains_key(api::CACHE_LAST_PLAYBACK));
+}
+
+#[test]
+fn playback_refresh_error_clears_stale_status_and_cache() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_error_path("GET", "/v1/me/player", 500, "SERVER_ERROR", "Server error.");
+
+    let refreshed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "__status_bar_elapsed_end",
+        json!({}),
+    );
+    assert!(matches!(refreshed.status_bar, Some(StatusBarUpdate::Clear)));
+    let (_, result, fake) = harness.finish();
+    assert!(result.is_ok());
+    assert!(!fake.cache.contains_key(api::CACHE_LAST_PLAYBACK));
+}
+
+#[test]
+fn expired_pending_playback_restores_previous_state() {
+    let track = |id: &str| Track {
+        id: id.to_string(),
+        name: id.to_string(),
+        uri: format!("spotify:track:{id}"),
+        ..Track::default()
+    };
+    let previous = Playback {
+        is_playing: false,
+        item: Some(track("previous")),
+        ..Playback::default()
+    };
+    let optimistic = Playback {
+        is_playing: true,
+        item: Some(track("optimistic")),
+        ..Playback::default()
+    };
+    let previous_context = PlayingContext {
+        kind: "playlist".to_string(),
+        id: "previous-playlist".to_string(),
+        uri: "spotify:playlist:previous-playlist".to_string(),
+        ..PlayingContext::default()
+    };
+    let mut plugin = SpotifyPlugin {
+        playback: Some(optimistic),
+        confirmed_track: Some(track("optimistic")),
+        playing_context: Some(PlayingContext::default()),
+        pending_playback: Some(PendingPlayback {
+            expectation: PlaybackExpectation::playing(Some(&previous)),
+            expires_at: Instant::now() - Duration::from_secs(1),
+            previous_playback: Some(previous.clone()),
+            previous_playing_context: Some(previous_context.clone()),
+        }),
+        ..SpotifyPlugin::default()
+    };
+
+    assert!(plugin.active_playback_expectation().is_none());
+    assert_eq!(plugin.playback, Some(previous));
+    assert_eq!(plugin.confirmed_track, Some(track("previous")));
+    assert_eq!(plugin.playing_context, Some(previous_context));
+    assert!(plugin.pending_playback.is_none());
 }
 
 trait GridViewTestExt {

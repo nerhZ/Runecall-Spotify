@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::util::{format_duration, join_artists, uri_to_web};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Track {
     pub id: String,
@@ -18,6 +20,7 @@ pub struct Track {
     pub is_episode: bool,
     pub track_number: u32,
     pub playlist_position: Option<usize>,
+    pub context_uri: Option<String>,
 }
 
 impl Track {
@@ -227,6 +230,24 @@ pub struct SearchResults {
     pub playlists: Vec<Playlist>,
 }
 
+pub fn merge_track_results(local: Vec<Track>, remote: Vec<Track>) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for track in local.into_iter().chain(remote) {
+        let key = if !track.id.is_empty() {
+            format!("id:{}", track.id)
+        } else if !track.uri.is_empty() {
+            format!("uri:{}", track.uri)
+        } else {
+            format!("title:{}:{}", track.name, track.artist_line())
+        };
+        if seen.insert(key) {
+            merged.push(track);
+        }
+    }
+    merged
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page<T> {
     #[serde(default)]
@@ -255,6 +276,48 @@ impl<T> Page<T> {
     pub fn next_cursor(&self) -> Option<String> {
         self.next_offset.map(|offset| offset.to_string())
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedContextTracks {
+    pub context_uri: String,
+    pub context_type: String,
+    pub tracks: Vec<Track>,
+    pub next_offset: Option<usize>,
+    pub total: usize,
+    pub complete: bool,
+}
+
+impl CachedContextTracks {
+    pub fn from_page(context_uri: &str, context_type: &str, page: &Page<Track>) -> Self {
+        Self {
+            context_uri: context_uri.to_string(),
+            context_type: context_type.to_string(),
+            tracks: page.items.clone(),
+            next_offset: page.next_offset,
+            total: page.total,
+            complete: page.next_offset.is_none(),
+        }
+    }
+
+    pub fn page(&self) -> Page<Track> {
+        Page {
+            items: self.tracks.clone(),
+            next_offset: if self.complete {
+                None
+            } else {
+                self.next_offset
+            },
+            total: self.total,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextTrackCache {
+    pub entries: BTreeMap<String, CachedContextTracks>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -659,6 +722,7 @@ fn parse_track(raw: &RawTrack) -> Track {
         is_episode,
         track_number: raw.track_number.unwrap_or(0),
         playlist_position: None,
+        context_uri: None,
     }
 }
 

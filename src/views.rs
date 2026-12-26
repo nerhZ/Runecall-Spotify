@@ -218,6 +218,8 @@ pub struct LibraryState {
     pub search: Option<SearchResults>,
     pub search_query: String,
     pub search_error: Option<String>,
+    pub cached_search: Option<SearchResults>,
+    pub cached_search_query: String,
     pub albums: Option<Page<Album>>,
     pub albums_error: Option<String>,
     pub playlists: Option<Page<Playlist>>,
@@ -247,6 +249,8 @@ impl LibraryState {
             search: None,
             search_query: String::new(),
             search_error: None,
+            cached_search: None,
+            cached_search_query: String::new(),
             albums: None,
             albums_error: None,
             playlists: None,
@@ -266,6 +270,8 @@ impl LibraryState {
             self.search_effective_query.clear();
             self.search_prefix_scope = None;
             self.search_scope_override = false;
+            self.cached_search = None;
+            self.cached_search_query.clear();
             return;
         }
         let previous_token = first_search_token(&self.query);
@@ -303,6 +309,27 @@ impl LibraryState {
         self.search_prefix_scope = None;
         self.search_scope_override = parsed.has_prefix;
         self.search_effective_query = parsed.query;
+    }
+
+    pub fn merged_search_results(&self) -> SearchResults {
+        let mut results = if self.search_query == self.search_effective_query {
+            self.search.clone().unwrap_or_default()
+        } else {
+            SearchResults::default()
+        };
+        if self.cached_search_query == self.search_effective_query
+            && let Some(cached) = self.cached_search.as_ref()
+        {
+            results.tracks =
+                crate::model::merge_track_results(cached.tracks.clone(), results.tracks);
+        }
+        results
+    }
+
+    pub fn has_search_results(&self) -> bool {
+        (self.search_query == self.search_effective_query && self.search.is_some())
+            || (self.cached_search_query == self.search_effective_query
+                && self.cached_search.is_some())
     }
 }
 
@@ -801,6 +828,18 @@ fn context_track_actions(
 
 fn search_track_actions(track: &Track, liked_mode: bool) -> Vec<Action> {
     let mut actions = single_track_actions(track, liked_mode);
+    actions.push(toggle_detail_action());
+    actions
+}
+
+fn search_track_actions_in_context(track: &Track) -> Vec<Action> {
+    let Some(context_uri) = track.context_uri.as_deref().filter(|uri| !uri.is_empty()) else {
+        return search_track_actions(track, false);
+    };
+    let position = track
+        .playlist_position
+        .unwrap_or_else(|| track.track_number.saturating_sub(1) as usize);
+    let mut actions = context_track_actions(track, context_uri, position, true);
     actions.push(toggle_detail_action());
     actions
 }
@@ -2031,7 +2070,8 @@ fn build_search_results_list_view(state: &LibraryState, _playback: Option<&Playb
         .client_filtering(false)
         .showing_detail(state.showing_detail)
         .filter(search_scope_filter(scope));
-    let Some(results) = state.search.as_ref() else {
+    let results = state.merged_search_results();
+    if !state.has_search_results() {
         let (title, description) = match scope {
             SearchScope::Tracks => (
                 format!("No tracks found for \"{query}\""),
@@ -2047,11 +2087,11 @@ fn build_search_results_list_view(state: &LibraryState, _playback: Option<&Playb
             ),
         };
         return view.empty_state(search_results_empty_state(state, title, description));
-    };
+    }
     let mut sections = Vec::new();
     match scope {
         SearchScope::All => {
-            let top_result = top_result_for(results, query);
+            let top_result = top_result_for(&results, query);
             if let Some(top_result) = top_result {
                 let item = match top_result {
                     TopResult::Artist(index) => search_artist_item(
@@ -2081,7 +2121,7 @@ fn build_search_results_list_view(state: &LibraryState, _playback: Option<&Playb
                         format!("search-track-{index}"),
                         track,
                         None,
-                        search_track_actions(track, false),
+                        search_track_actions_in_context(track),
                     )
                 })
                 .collect();
@@ -2137,7 +2177,7 @@ fn build_search_results_list_view(state: &LibraryState, _playback: Option<&Playb
                         format!("search-track-{index}"),
                         track,
                         None,
-                        search_track_actions(track, false),
+                        search_track_actions_in_context(track),
                     )
                 })
                 .collect();

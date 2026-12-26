@@ -8,13 +8,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::model::{
-    Album, AlbumDetail, Artist, Device, Page, Playback, Playlist, RawAlbum, RawArtist,
-    RawArtistTopTracks, RawDevices, RawPaging, RawPlayback, RawPlaylist, RawPlaylistTrack,
-    RawRecentlyPlayed, RawSavedAlbum, RawSavedTrack, RawSearch, RawTrack, SearchResults, Track,
-    parse_album_detail, parse_album_tracks_page, parse_artist, parse_artist_albums,
-    parse_artist_top_tracks, parse_devices, parse_playback, parse_playlist, parse_playlist_tracks,
-    parse_playlists, parse_recently_played, parse_saved_albums, parse_saved_tracks, parse_search,
-    parse_top_tracks,
+    Album, AlbumDetail, Artist, CachedContextTracks, ContextTrackCache, Device, Page, Playback,
+    Playlist, RawAlbum, RawArtist, RawArtistTopTracks, RawDevices, RawPaging, RawPlayback,
+    RawPlaylist, RawPlaylistTrack, RawRecentlyPlayed, RawSavedAlbum, RawSavedTrack, RawSearch,
+    RawTrack, SearchResults, Track, parse_album_detail, parse_album_tracks_page, parse_artist,
+    parse_artist_albums, parse_artist_top_tracks, parse_devices, parse_playback, parse_playlist,
+    parse_playlist_tracks, parse_playlists, parse_recently_played, parse_saved_albums,
+    parse_saved_tracks, parse_search, parse_top_tracks,
 };
 use crate::util::percent_encode;
 
@@ -42,10 +42,12 @@ pub const CACHE_TOP_TRACKS: &str = "spotify:v1:top_tracks";
 pub const CACHE_RECENT: &str = "spotify:v1:recently_played";
 pub const CACHE_LIKED: &str = "spotify:v1:liked_tracks";
 pub const CACHE_LAST_PLAYBACK: &str = "spotify:v1:last_playback";
-pub const CACHE_LAST_PLAYBACK_TTL_SECS: u64 = 86_400;
 pub const CACHE_LOCAL_RECENT: &str = "spotify:v1:local_recent";
 pub const CACHE_LOCAL_RECENT_TTL_SECS: u64 = 900;
-pub const CACHE_KEYS: [&str; 7] = [
+pub const CACHE_CONTEXT_TRACKS: &str = "spotify:v1:context_tracks";
+pub const CACHE_CONTEXT_TRACKS_TTL_SECS: u64 = 900;
+pub const CONTEXT_TRACK_CACHE_LIMIT: usize = 4;
+pub const CACHE_KEYS: [&str; 8] = [
     CACHE_PLAYLISTS,
     CACHE_ALBUMS,
     CACHE_TOP_TRACKS,
@@ -53,6 +55,7 @@ pub const CACHE_KEYS: [&str; 7] = [
     CACHE_LIKED,
     CACHE_LAST_PLAYBACK,
     CACHE_LOCAL_RECENT,
+    CACHE_CONTEXT_TRACKS,
 ];
 pub const NO_DEVICE_MESSAGE: &str =
     "No active Spotify Connect device - open Spotifast / Soloist or Spotify";
@@ -635,6 +638,15 @@ pub fn cache_read<T: DeserializeOwned>(host: &mut HostClient<'_>, key: &str) -> 
 }
 
 pub fn cache_write<T: Serialize>(host: &mut HostClient<'_>, key: &str, value: &T) {
+    cache_write_with_ttl(host, key, value, CACHE_TTL_SECS);
+}
+
+pub fn cache_write_with_ttl<T: Serialize>(
+    host: &mut HostClient<'_>,
+    key: &str,
+    value: &T,
+    ttl_secs: u64,
+) {
     let raw = match serde_json::to_string(value) {
         Ok(raw) => raw,
         Err(error) => {
@@ -642,8 +654,43 @@ pub fn cache_write<T: Serialize>(host: &mut HostClient<'_>, key: &str, value: &T
             return;
         }
     };
-    if let Err(error) = host.cache_set(key, raw, CACHE_TTL_SECS) {
+    if let Err(error) = host.cache_set(key, raw, ttl_secs) {
         eprintln!("runecall-spotify: cache write failed for {key}: {error}");
+    }
+}
+
+pub fn read_context_tracks(
+    host: &mut HostClient<'_>,
+    context_uri: &str,
+) -> Option<CachedContextTracks> {
+    cache_read::<ContextTrackCache>(host, CACHE_CONTEXT_TRACKS)?
+        .entries
+        .get(context_uri)
+        .cloned()
+}
+
+pub fn write_context_tracks(host: &mut HostClient<'_>, entry: &CachedContextTracks) {
+    let mut cache = cache_read::<ContextTrackCache>(host, CACHE_CONTEXT_TRACKS).unwrap_or_default();
+    if !cache.entries.contains_key(&entry.context_uri)
+        && cache.entries.len() >= CONTEXT_TRACK_CACHE_LIMIT
+        && let Some(oldest_key) = cache.entries.keys().next().cloned()
+    {
+        cache.entries.remove(&oldest_key);
+    }
+    cache
+        .entries
+        .insert(entry.context_uri.clone(), entry.clone());
+    cache_write_with_ttl(
+        host,
+        CACHE_CONTEXT_TRACKS,
+        &cache,
+        CACHE_CONTEXT_TRACKS_TTL_SECS,
+    );
+}
+
+pub fn clear_playback_cache(host: &mut HostClient<'_>) {
+    if let Err(error) = host.cache_delete(CACHE_LAST_PLAYBACK) {
+        eprintln!("runecall-spotify: could not clear playback cache: {error}");
     }
 }
 

@@ -1,6 +1,6 @@
 id = "spotify"
 name = "Spotify"
-version = "0.2.1"
+version = "0.2.2"
 protocol = 1
 description = "Search, browse, and control Spotify and Spotifast (Soloist) playback from Runecall."
 author = "Runecall / Nerhz"
