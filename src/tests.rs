@@ -3076,7 +3076,7 @@ fn sync_library_indexes_connect_callbacks_and_open_context_pushes_album() {
         json_body(&harness.fake.http_requests[2]),
         json!({
             "context_uri": "spotify:album:album-1",
-            "offset": { "position": 0 }
+            "offset": { "uri": "spotify:track:track-1" }
         })
     );
 }
@@ -7376,6 +7376,64 @@ fn status_bar_elapsed_end_refreshes_looped_track_silently() {
         }
         other => panic!("unexpected status bar update: {other:?}"),
     }
+}
+
+#[test]
+fn play_track_in_playlist_uses_uri_offset_and_falls_back_for_local() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_status_path("PUT", "/v1/me/player/play", 204);
+    fake.respond_json_path("GET", "/v1/me/player", json!({}));
+    let mut harness = Harness::spawn(fake);
+
+    harness.action(
+        "library",
+        "playlist-vibes",
+        "playlist-vibes-track-42",
+        "play-track",
+        json!({
+            "id": "bixby-1",
+            "uri": "spotify:track:bixby-1",
+            "title": "Bixby Track",
+            "context_uri": "spotify:playlist:vibes",
+            "position": 42
+        }),
+    );
+    assert_eq!(
+        json_body(&harness.fake.http_requests[0]),
+        json!({
+            "context_uri": "spotify:playlist:vibes",
+            "offset": { "uri": "spotify:track:bixby-1" }
+        })
+    );
+
+    harness.fake.http_requests.clear();
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/play", 204);
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", json!({}));
+    harness.action(
+        "library",
+        "playlist-vibes",
+        "playlist-vibes-track-7",
+        "play-track",
+        json!({
+            "id": "local-7",
+            "uri": "spotify:local:Artist:Album:Title:180",
+            "title": "Local Track",
+            "context_uri": "spotify:playlist:vibes",
+            "position": 7
+        }),
+    );
+    assert_eq!(
+        json_body(&harness.fake.http_requests[0]),
+        json!({
+            "context_uri": "spotify:playlist:vibes",
+            "offset": { "position": 7 }
+        })
+    );
 }
 
 trait GridViewTestExt {

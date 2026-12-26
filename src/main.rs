@@ -2469,9 +2469,15 @@ impl SpotifyPlugin {
         let body = if let Some(context_uri) =
             Some(payload_text(payload, "context_uri")).filter(|uri| !uri.is_empty())
         {
+            let offset = if uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:")
+            {
+                json!({ "uri": uri })
+            } else {
+                json!({ "position": payload_position(payload) })
+            };
             json!({
                 "context_uri": context_uri,
-                "offset": { "position": payload_position(payload) },
+                "offset": offset,
             })
         } else {
             json!({ "uris": [uri] })
