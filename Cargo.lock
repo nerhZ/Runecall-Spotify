@@ -35,7 +35,7 @@ dependencies = [
 [[package]]
 name = "runecall-plugin-proto"
 version = "0.1.0"
-source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.14.0#6fecc9ccc022f4c55bb19fef75308d1e42b44ea8"
+source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.19.0#0899566164bc780993e4f037a713ae1299dd1879"
 dependencies = [
  "serde",
  "serde_json",
@@ -44,7 +44,7 @@ dependencies = [
 [[package]]
 name = "runecall-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.14.0#6fecc9ccc022f4c55bb19fef75308d1e42b44ea8"
+source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.19.0#0899566164bc780993e4f037a713ae1299dd1879"
 dependencies = [
  "runecall-plugin-proto",
  "serde",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "runecall-spotify"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "runecall-plugin-sdk",
  "serde",

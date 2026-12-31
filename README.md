@@ -41,6 +41,7 @@ The plugin uses Runecall's host RPCs for HTTP, OAuth PKCE, encrypted secrets, ca
 - **No-view commands** for play/pause, next track, previous track, and like/unlike current track.
 - **Root search index**: saved playlists and albums are indexed as Connect-backed `library` callbacks, rebuilt by `sync-library` and refreshed best-effort when browsing saved collections.
 - **Resilience**: one transparent `401` refresh and retry, clean `204` handling, no-active-device and restriction-violation recovery, `429` messages using `Retry-After`, expired refresh-token cleanup that returns to Step 3 with a saved Client ID prefilled, offline-safe token preservation for transient errors, and 60 second host caching for saved collections, recent tracks, and top tracks.
+- **Warm reopens**: the manifest opts into `keep_loaded = true` (overridable via **Keep loaded in memory** in Runecall **Settings -> Plugins**). Reopening the library paints the cached home snapshot immediately, refreshes playback, skips fresh recent/top caches, preserves row order for unchanged tracks, and avoids a second render when nothing changed.
 
 ## Spotify app setup
 

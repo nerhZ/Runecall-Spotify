@@ -198,7 +198,7 @@ impl PlayingContext {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeData {
     pub recently_played: Vec<Track>,
     pub top_tracks: Vec<Track>,
@@ -710,6 +710,17 @@ fn track_detail_content(track: &Track) -> DetailContent {
         markdown: Some(track_markdown(track)),
         image: Some(cover_icon(track.image_url.as_deref(), true)),
         metadata,
+        ..DetailContent::default()
+    }
+}
+
+fn home_track_item_id(prefix: &str, index: usize, track: &Track) -> String {
+    if !track.id.is_empty() {
+        format!("{prefix}-{}", track.id)
+    } else if let Some(id) = id_from_spotify_uri(&track.uri) {
+        format!("{prefix}-{id}")
+    } else {
+        format!("{prefix}-{index}")
     }
 }
 
@@ -967,6 +978,7 @@ fn album_detail_content(album: &Album) -> DetailContent {
                 tone: Tone::Muted,
             },
         ],
+        ..DetailContent::default()
     }
 }
 
@@ -1011,6 +1023,7 @@ fn playlist_detail_content(playlist: &Playlist) -> DetailContent {
                 tone: Tone::Muted,
             },
         ],
+        ..DetailContent::default()
     }
 }
 
@@ -1060,6 +1073,7 @@ fn artist_detail_content(artist: &Artist) -> DetailContent {
                 tone: Tone::Muted,
             },
         ],
+        ..DetailContent::default()
     }
 }
 
@@ -1752,6 +1766,7 @@ fn home_playing_context_item(playback: &Playback, context: &PlayingContext) -> O
                 tone: badge.tone,
             },
         ],
+        ..DetailContent::default()
     };
     Some(
         ListItem::new("home-now-playing-context", context.title.clone())
@@ -1825,6 +1840,21 @@ fn home_now_playing_item(
     Some(item.accessory(playback_state_badge(Some(playback), "Playing")))
 }
 
+fn home_idle_device_item(playback: &Playback, device: &Device) -> ListItem {
+    let actions = vec![toggle_playback_action(playback), switch_device_action()];
+    ListItem::new("home-idle-device", "Resume playback")
+        .subtitle(format!("Idle on {} - resume current queue", device.name))
+        .icon(named_icon("play"))
+        .actions(panel(actions))
+        .accessory(Accessory {
+            text: Some("Idle".to_string()),
+            tag: None,
+            icon: None,
+            tone: Tone::Muted,
+            tooltip: None,
+        })
+}
+
 fn search_results_empty_state(
     state: &LibraryState,
     title: String,
@@ -1863,6 +1893,8 @@ fn build_search_home_view(
         }
         if let Some(item) = home_now_playing_item(playback, playing_context) {
             now_playing_items.push(item);
+        } else if let Some(device) = playback.device.as_ref() {
+            now_playing_items.push(home_idle_device_item(playback, device));
         }
     }
     let now_playing_subtitle = playback
@@ -1881,7 +1913,7 @@ fn build_search_home_view(
             .enumerate()
             .map(|(index, track)| {
                 track_item(
-                    format!("recent-{index}"),
+                    home_track_item_id("recent", index, track),
                     track,
                     None,
                     search_track_actions(track, false),
@@ -1901,7 +1933,7 @@ fn build_search_home_view(
             .enumerate()
             .map(|(index, track)| {
                 track_item(
-                    format!("top-{index}"),
+                    home_track_item_id("top", index, track),
                     track,
                     None,
                     search_track_actions(track, false),
@@ -2821,6 +2853,7 @@ pub fn build_devices_view(
                     },
                 },
             ],
+            ..DetailContent::default()
         };
 
         let item_id = format!("device-{index}-{}", device.target_id().unwrap_or("unknown"));
