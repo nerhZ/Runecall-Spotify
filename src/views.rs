@@ -1212,6 +1212,18 @@ fn status_volume_up_action() -> Action {
     .tone(Tone::Neutral)
 }
 
+fn status_toggle_shuffle_action(playback: &Playback) -> Action {
+    let (title, tone) = if playback.shuffle_state {
+        ("Shuffle", Tone::Success)
+    } else {
+        ("Shuffle Off", Tone::Muted)
+    };
+    Action::callback("status-toggle-shuffle", title, json!({}))
+        .shortcut("Alt+H")
+        .icon(named_icon("shuffle"))
+        .tone(tone)
+}
+
 fn status_cycle_repeat_action(playback: &Playback) -> Action {
     let (title, icon, tone) = match playback.repeat_state.as_str() {
         "context" => ("Repeat", "repeat", Tone::Success),
@@ -1241,6 +1253,7 @@ pub fn build_now_playing_status_bar(playback: Option<&Playback>) -> Option<Statu
         .action(status_seek_forward_action())
         .action(status_volume_down_action())
         .action(status_volume_up_action())
+        .action(status_toggle_shuffle_action(playback))
         .action(status_cycle_repeat_action(playback));
     if track.duration_ms > 0 {
         let total_secs = track.duration_ms / 1000;

@@ -4230,7 +4230,7 @@ fn status_bar_builds_playing_paused_and_none_states() {
         bar.activity,
         Some(StatusActivity::Equalizer { active: true })
     );
-    assert_eq!(bar.actions.len(), 8);
+    assert_eq!(bar.actions.len(), 9);
 
     let toggle = &bar.actions[0];
     assert_eq!(toggle.id, "status-toggle-playback");
@@ -4271,7 +4271,31 @@ fn status_bar_builds_playing_paused_and_none_states() {
         other => panic!("unexpected status next action: {other:?}"),
     }
 
-    let repeat = &bar.actions[7];
+    let shuffle = &bar.actions[7];
+    assert_eq!(shuffle.id, "status-toggle-shuffle");
+    assert_eq!(shuffle.title, "Shuffle Off");
+    assert_eq!(shuffle.shortcut.as_deref(), Some("Alt+H"));
+    assert_eq!(shuffle.tone, Tone::Muted);
+    assert_eq!(
+        shuffle.icon.as_ref().unwrap().source,
+        IconSource::Named("shuffle".to_string())
+    );
+    match &shuffle.kind {
+        ActionKind::Callback { payload } => assert_eq!(payload, &json!({})),
+        other => panic!("unexpected status shuffle action: {other:?}"),
+    }
+
+    let mut shuffle_on = playing.clone();
+    shuffle_on.shuffle_state = true;
+    let shuffle = &bar_from(&shuffle_on).actions[7];
+    assert_eq!(shuffle.title, "Shuffle");
+    assert_eq!(shuffle.tone, Tone::Success);
+    assert_eq!(
+        shuffle.icon.as_ref().unwrap().source,
+        IconSource::Named("shuffle".to_string())
+    );
+
+    let repeat = &bar.actions[8];
     assert_eq!(repeat.id, "status-cycle-repeat");
     assert_eq!(repeat.title, "Repeat Off");
     assert_eq!(repeat.shortcut.as_deref(), Some("Alt+R"));
@@ -4287,7 +4311,7 @@ fn status_bar_builds_playing_paused_and_none_states() {
 
     let mut repeat_context = playing.clone();
     repeat_context.repeat_state = "context".to_string();
-    let context_repeat = &bar_from(&repeat_context).actions[7];
+    let context_repeat = &bar_from(&repeat_context).actions[8];
     assert_eq!(context_repeat.title, "Repeat");
     assert_eq!(context_repeat.tone, Tone::Success);
     assert_eq!(
@@ -4297,7 +4321,7 @@ fn status_bar_builds_playing_paused_and_none_states() {
 
     let mut repeat_track = playing.clone();
     repeat_track.repeat_state = "track".to_string();
-    let track_repeat = &bar_from(&repeat_track).actions[7];
+    let track_repeat = &bar_from(&repeat_track).actions[8];
     assert_eq!(track_repeat.title, "Repeat One");
     assert_eq!(track_repeat.tone, Tone::Success);
     assert_eq!(
@@ -4368,7 +4392,7 @@ fn status_bar_actions_route_and_refresh_status() {
         panic!("home frame should set the status bar");
     };
     assert_eq!(home_bar.title, "Midnight City");
-    assert_eq!(home_bar.actions.len(), 8);
+    assert_eq!(home_bar.actions.len(), 9);
     assert_eq!(home_bar.actions[0].shortcut.as_deref(), Some("Alt+1"));
     harness.clear_captures();
 
@@ -7135,7 +7159,7 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     let mut harness = initialized(fake);
     let home = harness.open("library", "", json!({}));
     match home.status_bar.as_ref().unwrap() {
-        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[7].title, "Repeat Off"),
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[8].title, "Repeat Off"),
         other => panic!("unexpected status bar: {other:?}"),
     }
 
@@ -7149,8 +7173,8 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     assert_eq!(next.toast.as_ref().unwrap().title, "Repeat");
     match next.status_bar.as_ref().unwrap() {
         StatusBarUpdate::Set(bar) => {
-            assert_eq!(bar.actions[7].title, "Repeat");
-            assert_eq!(bar.actions[7].tone, Tone::Success);
+            assert_eq!(bar.actions[8].title, "Repeat");
+            assert_eq!(bar.actions[8].tone, Tone::Success);
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
@@ -7165,8 +7189,8 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     assert_eq!(next.toast.as_ref().unwrap().title, "Repeat One");
     match next.status_bar.as_ref().unwrap() {
         StatusBarUpdate::Set(bar) => {
-            assert_eq!(bar.actions[7].title, "Repeat One");
-            assert_eq!(bar.actions[7].tone, Tone::Success);
+            assert_eq!(bar.actions[8].title, "Repeat One");
+            assert_eq!(bar.actions[8].tone, Tone::Success);
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
@@ -7181,8 +7205,8 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     assert_eq!(next.toast.as_ref().unwrap().title, "Repeat Off");
     match next.status_bar.as_ref().unwrap() {
         StatusBarUpdate::Set(bar) => {
-            assert_eq!(bar.actions[7].title, "Repeat Off");
-            assert_eq!(bar.actions[7].tone, Tone::Muted);
+            assert_eq!(bar.actions[8].title, "Repeat Off");
+            assert_eq!(bar.actions[8].tone, Tone::Muted);
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
@@ -7230,7 +7254,124 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
     );
     assert_eq!(failed.toast.as_ref().unwrap().style, ToastStyle::Error);
     match failed.status_bar.as_ref().unwrap() {
-        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[7].title, "Repeat Off"),
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[8].title, "Repeat Off"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+}
+
+#[test]
+fn status_bar_shuffle_toggles_and_preserves_state_on_error() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    seed_context_cache(&mut fake, "spotify:album:album-1", "album", Vec::new(), 0);
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "album", "spotify:album:album-1"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/shuffle?state=true", 204);
+    fake.respond_status_path("PUT", "/v1/me/player/shuffle?state=false", 204);
+    let mut harness = initialized(fake);
+    let home = harness.open("library", "", json!({}));
+    match home.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].id, "status-toggle-shuffle");
+            assert_eq!(bar.actions[7].title, "Shuffle Off");
+            assert_eq!(bar.actions[7].tone, Tone::Muted);
+            assert_eq!(bar.actions[7].shortcut.as_deref(), Some("Alt+H"));
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let enabled = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-shuffle",
+        json!({}),
+    );
+    assert_eq!(enabled.toast.as_ref().unwrap().title, "Shuffle");
+    assert_eq!(
+        enabled.toast.as_ref().unwrap().message.as_deref(),
+        Some("On")
+    );
+    match enabled.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].title, "Shuffle");
+            assert_eq!(bar.actions[7].tone, Tone::Success);
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let disabled = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-shuffle",
+        json!({}),
+    );
+    assert_eq!(
+        disabled.toast.as_ref().unwrap().message.as_deref(),
+        Some("Off")
+    );
+    match disabled.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => {
+            assert_eq!(bar.actions[7].title, "Shuffle Off");
+            assert_eq!(bar.actions[7].tone, Tone::Muted);
+        }
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+    assert_eq!(
+        request_pairs(&harness.fake),
+        vec![
+            ("GET".to_string(), spotify_url("/v1/me/player")),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/me/player/recently-played?limit=10")
+            ),
+            (
+                "GET".to_string(),
+                spotify_url("/v1/me/top/tracks?limit=10&time_range=medium_term")
+            ),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/shuffle?state=true")
+            ),
+            (
+                "PUT".to_string(),
+                spotify_url("/v1/me/player/shuffle?state=false")
+            ),
+        ]
+    );
+
+    harness.fake.http_requests.clear();
+    harness.fake.respond_error_path(
+        "PUT",
+        "/v1/me/player/shuffle?state=true",
+        500,
+        "UNKNOWN",
+        "Shuffle failed",
+    );
+    let failed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-shuffle",
+        json!({}),
+    );
+    assert_eq!(failed.toast.as_ref().unwrap().style, ToastStyle::Error);
+    match failed.status_bar.as_ref().unwrap() {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.actions[7].title, "Shuffle Off"),
         other => panic!("unexpected status bar: {other:?}"),
     }
 }

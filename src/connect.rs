@@ -428,6 +428,28 @@ pub fn repeat_with_recovery<A: PlaybackApi>(
     }
 }
 
+pub fn shuffle_with_recovery<A: PlaybackApi>(
+    api: &mut A,
+    shuffle: bool,
+    preferred_device: &str,
+) -> Result<PlaybackResult, ApiError> {
+    let base_path = format!("/v1/me/player/shuffle?state={shuffle}");
+    match api.send("PUT", &base_path, None) {
+        Ok(_) => Ok(PlaybackResult::default()),
+        Err(error) if error.is_recoverable_playback_error() => {
+            let deprioritize_active = error.is_restriction_violated();
+            recover_command(
+                api,
+                "PUT",
+                preferred_device,
+                deprioritize_active,
+                |device_id| with_device_id(&base_path, device_id),
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1055,6 +1077,54 @@ mod tests {
                 call(
                     "PUT",
                     "/v1/me/player/repeat?state=track&device_id=soloist-id",
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn shuffle_with_recovery_sends_boolean_state_and_recovers() {
+        let mut direct = FakePlaybackApi::new(vec![], [ok(204)]);
+        let result = shuffle_with_recovery(&mut direct, true, "").unwrap();
+        assert_eq!(result, PlaybackResult::default());
+        assert_eq!(
+            direct.calls,
+            vec![call("PUT", "/v1/me/player/shuffle?state=true", None)]
+        );
+
+        let mut off = FakePlaybackApi::new(vec![], [ok(204)]);
+        shuffle_with_recovery(&mut off, false, "").unwrap();
+        assert_eq!(
+            off.calls,
+            vec![call("PUT", "/v1/me/player/shuffle?state=false", None)]
+        );
+
+        let mut recovered = FakePlaybackApi::new(
+            vec![spotifast_active(), soloist_inactive()],
+            [Err(restriction_violated()), ok(204), ok(204)],
+        );
+        let result = shuffle_with_recovery(&mut recovered, true, "").unwrap();
+        assert_eq!(
+            result,
+            PlaybackResult {
+                device_name: Some("Spotifast Soloist (58c712a3)".to_string()),
+                recovered: true,
+            }
+        );
+        assert_eq!(
+            recovered.calls,
+            vec![
+                call("PUT", "/v1/me/player/shuffle?state=true", None),
+                call("GET", "/v1/me/player/devices", None),
+                call(
+                    "PUT",
+                    "/v1/me/player",
+                    Some(json!({ "device_ids": ["soloist-id"], "play": false }))
+                ),
+                call(
+                    "PUT",
+                    "/v1/me/player/shuffle?state=true&device_id=soloist-id",
                     None
                 ),
             ]

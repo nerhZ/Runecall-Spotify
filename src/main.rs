@@ -3724,6 +3724,37 @@ impl SpotifyPlugin {
         }
     }
 
+    fn handle_toggle_shuffle(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
+        let Some(playback) = self.playback.as_ref() else {
+            return views::apply_status_bar(
+                RenderFrame::noop().with_toast(error_toast(
+                    "Shuffle Unavailable",
+                    "Start playback in Spotify first.",
+                )),
+                None,
+            );
+        };
+        let next_state = !playback.shuffle_state;
+        let preferred = self.config.preferred_device.clone();
+        let market = self.config.market.clone();
+        let result = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            connect::shuffle_with_recovery(&mut spotify, next_state, &preferred)
+        };
+        match result {
+            Ok(_) => {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.shuffle_state = next_state;
+                }
+                self.finish_playback_action_without_refetch(
+                    host,
+                    success_toast("Shuffle", if next_state { "On" } else { "Off" }),
+                )
+            }
+            Err(error) => self.action_error_frame(host, &error),
+        }
+    }
+
     fn handle_cycle_repeat(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         let Some(playback) = self.playback.as_ref() else {
             return views::apply_status_bar(
@@ -4860,6 +4891,7 @@ impl Plugin for SpotifyPlugin {
             "status-seek-forward" => self.handle_seek_relative(host, 15_000),
             "status-vol-down" => self.handle_adjust_volume(host, -10),
             "status-vol-up" => self.handle_adjust_volume(host, 10),
+            "status-toggle-shuffle" => self.handle_toggle_shuffle(host),
             "status-cycle-repeat" => self.handle_cycle_repeat(host),
             "__status_bar_elapsed_end" => self.handle_status_bar_elapsed_end(host),
             "toggle-like" => self.handle_toggle_like(host, payload),
