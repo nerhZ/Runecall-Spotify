@@ -787,17 +787,6 @@ impl SpotifyPlugin {
         }
     }
 
-    fn is_library_home_visible(&self) -> bool {
-        matches!(
-            self.nav_stack.last(),
-            Some(ViewContext::Root(RootContext {
-                kind: RootKind::Library,
-                ..
-            }))
-        ) && self.library.tab == LibraryTab::Search
-            && self.library.query.trim().is_empty()
-    }
-
     fn merge_recent_tracks(
         local: &[Track],
         remote: &[Track],
@@ -1232,7 +1221,18 @@ impl SpotifyPlugin {
         }
 
         if let Some(update) = playback_update {
+            let previous_track = self.confirmed_track.clone();
             self.playback = update;
+            let current_id = self
+                .playback
+                .as_ref()
+                .and_then(|playback| playback.item.as_ref())
+                .map(|track| track.id.clone());
+            if let Some(previous) = previous_track
+                && current_id.as_deref() != Some(previous.id.as_str())
+            {
+                self.record_recent_track(host, previous);
+            }
             self.confirmed_track = if playback_is_live {
                 self.playback.as_ref().and_then(|p| p.item.clone())
             } else {
@@ -2195,7 +2195,8 @@ impl SpotifyPlugin {
             })) => self.now_playing_root_frame(),
             Some(ViewContext::Root(RootContext {
                 kind: RootKind::Devices,
-            })) => views::apply_status_bar(
+            }))
+            | Some(ViewContext::Devices) => views::apply_status_bar(
                 RenderFrame::replace(views::build_devices_view(
                     &self.devices,
                     &self.config.preferred_device,
@@ -2211,6 +2212,111 @@ impl SpotifyPlugin {
             }) => views::apply_status_bar(self.album_context_frame(), self.playback.as_ref()),
             _ => views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref()),
         }
+    }
+
+    fn retained_playback_frame(&self) -> Option<RenderFrame> {
+        let mut frame = self.playback_view_frame();
+        if frame.view.is_some() {
+            frame.nav = NavDirective::Retain;
+            Some(frame)
+        } else {
+            None
+        }
+    }
+
+    fn popped_parent_frame(
+        &mut self,
+        host: &mut HostClient<'_>,
+    ) -> Result<Option<RenderFrame>, SdkError> {
+        if let Err(error) = self.refresh_view_devices_if_needed(host) {
+            return Ok(Some(self.reconnect_frame(host, &error)));
+        }
+        Ok(self.retained_playback_frame())
+    }
+
+    fn refresh_view_devices_if_needed(
+        &mut self,
+        host: &mut HostClient<'_>,
+    ) -> Result<(), ApiError> {
+        let needs_devices = match self.nav_stack.last() {
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::Devices,
+                ..
+            }))
+            | Some(ViewContext::Devices) => true,
+            Some(ViewContext::Root(RootContext {
+                kind: RootKind::NowPlaying,
+                ..
+            })) => self.playback.is_none(),
+            _ => false,
+        };
+        if needs_devices {
+            self.refresh_devices_data(host)?;
+        }
+        Ok(())
+    }
+
+    fn adopt_live_playback(
+        &mut self,
+        host: &mut HostClient<'_>,
+        playback: Option<Playback>,
+    ) -> Result<bool, ApiError> {
+        if let Some(expectation) = self.active_playback_expectation() {
+            let confirmed = playback
+                .as_ref()
+                .is_some_and(|playback| expectation.matches(playback));
+            if !confirmed {
+                return Ok(false);
+            }
+            self.pending_playback = None;
+        }
+        self.adopt_playback_state(host, playback)?;
+        Ok(true)
+    }
+
+    fn refreshed_view_with_toast(&self, toast: Toast) -> RenderFrame {
+        self.retained_playback_frame()
+            .unwrap_or_else(|| views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref()))
+            .with_toast(toast)
+    }
+
+    fn refreshed_action_error_frame(
+        &mut self,
+        host: &mut HostClient<'_>,
+        error: &ApiError,
+    ) -> RenderFrame {
+        if error.is_unauthorized() {
+            self.reconnect_frame(host, error)
+        } else {
+            let toast = toast_for_api_error(error);
+            self.refreshed_view_with_toast(toast)
+        }
+    }
+
+    fn refresh_live_playback_for_action(
+        &mut self,
+        host: &mut HostClient<'_>,
+        action: &str,
+    ) -> Option<RenderFrame> {
+        let market = self.config.market.clone();
+        let fresh = {
+            let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
+            spotify.get_player()
+        };
+        match fresh {
+            Ok(playback) => {
+                if let Err(error) = self.adopt_live_playback(host, playback) {
+                    return Some(self.reconnect_frame(host, &error));
+                }
+            }
+            Err(error) if error.is_unauthorized() => {
+                return Some(self.reconnect_frame(host, &error));
+            }
+            Err(error) => {
+                eprintln!("{PROGRAM_NAME}: failed to refresh playback before {action}: {error}");
+            }
+        }
+        None
     }
 
     fn reload_now_playing_frame(
@@ -2236,16 +2342,7 @@ impl SpotifyPlugin {
         };
         match fetched {
             Ok(playback) => {
-                if let Some(expectation) = self.active_playback_expectation() {
-                    let confirmed = playback
-                        .as_ref()
-                        .is_some_and(|playback| expectation.matches(playback));
-                    if !confirmed {
-                        return;
-                    }
-                    self.pending_playback = None;
-                }
-                if let Err(error) = self.adopt_playback_state(host, playback) {
+                if let Err(error) = self.adopt_live_playback(host, playback) {
                     eprintln!("{PROGRAM_NAME}: failed to resolve playing context: {error}");
                 }
             }
@@ -3599,14 +3696,10 @@ impl SpotifyPlugin {
             let mut spotify = SpotifyApi::new(host, Some(market.as_str()));
             spotify.get_player()
         };
-        if let Ok(Some(playback)) = fresh {
-            let can_adopt = self
-                .active_playback_expectation()
-                .is_none_or(|expectation| expectation.matches(&playback));
-            if can_adopt {
-                self.pending_playback = None;
-                self.playback = Some(playback);
-            }
+        if let Ok(Some(playback)) = fresh
+            && let Err(error) = self.adopt_live_playback(host, Some(playback))
+        {
+            return self.reconnect_frame(host, &error);
         }
         let current_progress = self.playback.as_ref().map(|p| p.progress_ms).unwrap_or(0);
         let duration_ms = self
@@ -3640,19 +3733,17 @@ impl SpotifyPlugin {
                     success_toast(title, util::format_duration(target_ms)),
                 )
             }
-            Err(error) => self.action_error_frame(host, &error),
+            Err(error) => self.refreshed_action_error_frame(host, &error),
         }
     }
 
     fn handle_status_bar_elapsed_end(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
         self.refresh_playback_state(host);
-        if self.is_now_playing_root() {
-            self.now_playing_root_frame()
-        } else if self.is_library_home_visible() {
-            self.library_root_frame()
-        } else {
-            views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref())
+        if let Err(error) = self.refresh_view_devices_if_needed(host) {
+            return self.reconnect_frame(host, &error);
         }
+        self.retained_playback_frame()
+            .unwrap_or_else(|| views::apply_status_bar(RenderFrame::noop(), self.playback.as_ref()))
     }
 
     fn handle_adjust_volume(&mut self, host: &mut HostClient<'_>, delta: i32) -> RenderFrame {
@@ -3685,15 +3776,15 @@ impl SpotifyPlugin {
             Ok(Some(vol)) => vol,
             Ok(None) => {
                 if let Some(player) = fresh_player {
-                    self.playback = Some(player);
+                    self.pending_playback = None;
+                    if let Err(error) = self.adopt_playback_state(host, Some(player)) {
+                        return self.reconnect_frame(host, &error);
+                    }
                 }
-                return views::apply_status_bar(
-                    RenderFrame::noop().with_toast(error_toast(
-                        "Volume Unavailable",
-                        "Active device does not report adjustable volume.",
-                    )),
-                    self.playback.as_ref(),
-                );
+                return self.refreshed_view_with_toast(error_toast(
+                    "Volume Unavailable",
+                    "Active device does not report adjustable volume.",
+                ));
             }
             Err(error) => return self.action_error_frame(host, &error),
         };
@@ -3708,8 +3799,10 @@ impl SpotifyPlugin {
                     if let Some(device) = player.device.as_mut() {
                         device.volume_percent = Some(next_vol);
                     }
-                    self.playback = Some(player);
                     self.pending_playback = None;
+                    if let Err(error) = self.adopt_playback_state(host, Some(player)) {
+                        return self.reconnect_frame(host, &error);
+                    }
                 } else if let Some(playback) = self.playback.as_mut()
                     && let Some(device) = playback.device.as_mut()
                 {
@@ -3725,14 +3818,14 @@ impl SpotifyPlugin {
     }
 
     fn handle_toggle_shuffle(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
+        if let Some(frame) = self.refresh_live_playback_for_action(host, "shuffle") {
+            return frame;
+        }
         let Some(playback) = self.playback.as_ref() else {
-            return views::apply_status_bar(
-                RenderFrame::noop().with_toast(error_toast(
-                    "Shuffle Unavailable",
-                    "Start playback in Spotify first.",
-                )),
-                None,
-            );
+            return self.refreshed_view_with_toast(error_toast(
+                "Shuffle Unavailable",
+                "Start playback in Spotify first.",
+            ));
         };
         let next_state = !playback.shuffle_state;
         let preferred = self.config.preferred_device.clone();
@@ -3751,19 +3844,19 @@ impl SpotifyPlugin {
                     success_toast("Shuffle", if next_state { "On" } else { "Off" }),
                 )
             }
-            Err(error) => self.action_error_frame(host, &error),
+            Err(error) => self.refreshed_action_error_frame(host, &error),
         }
     }
 
     fn handle_cycle_repeat(&mut self, host: &mut HostClient<'_>) -> RenderFrame {
+        if let Some(frame) = self.refresh_live_playback_for_action(host, "repeat") {
+            return frame;
+        }
         let Some(playback) = self.playback.as_ref() else {
-            return views::apply_status_bar(
-                RenderFrame::noop().with_toast(error_toast(
-                    "Repeat Unavailable",
-                    "Start playback in Spotify first.",
-                )),
-                None,
-            );
+            return self.refreshed_view_with_toast(error_toast(
+                "Repeat Unavailable",
+                "Start playback in Spotify first.",
+            ));
         };
         let next_state = playback.next_repeat_state();
         let preferred = self.config.preferred_device.clone();
@@ -3784,7 +3877,7 @@ impl SpotifyPlugin {
                 };
                 self.finish_playback_action_without_refetch(host, success_toast(title, message))
             }
-            Err(error) => self.action_error_frame(host, &error),
+            Err(error) => self.refreshed_action_error_frame(host, &error),
         }
     }
 
@@ -3867,7 +3960,9 @@ impl SpotifyPlugin {
                     self.pending_playback = None;
                     if let Some(mut playback) = playback {
                         playback.is_playing = false;
-                        self.set_optimistic_playback(host, playback);
+                        if let Err(error) = self.adopt_playback_state(host, Some(playback)) {
+                            return self.reconnect_frame(host, &error);
+                        }
                     }
                 } else {
                     if let Some(mut playback) = playback {
@@ -5108,13 +5203,13 @@ impl Plugin for SpotifyPlugin {
     fn nav_popped(
         &mut self,
         params: NavPoppedParams,
-        _host: &mut HostClient<'_>,
+        host: &mut HostClient<'_>,
     ) -> Result<Option<RenderFrame>, SdkError> {
         if params.active_view_id == self.root_view_id() {
             while self.nav_stack.len() > 1 {
                 self.nav_stack.pop();
             }
-            return Ok(None);
+            return self.popped_parent_frame(host);
         }
         if let Some(position) = self
             .nav_stack
@@ -5122,7 +5217,7 @@ impl Plugin for SpotifyPlugin {
             .rposition(|context| self.context_id(context) == params.active_view_id)
         {
             self.nav_stack.truncate(position + 1);
-            return Ok(None);
+            return self.popped_parent_frame(host);
         }
         if let Some(tab) = LibraryTab::from_view_id(&params.active_view_id) {
             self.root = RootKind::Library;
@@ -5131,6 +5226,7 @@ impl Plugin for SpotifyPlugin {
             self.nav_stack = vec![ViewContext::Root(RootContext {
                 kind: RootKind::Library,
             })];
+            return self.popped_parent_frame(host);
         }
         Ok(None)
     }
@@ -5180,6 +5276,12 @@ impl Plugin for SpotifyPlugin {
                 return Ok(Some(self.reconnect_frame(host, &error)));
             }
             return Ok(Some(self.library_root_frame()));
+        }
+        if let Err(error) = self.refresh_view_devices_if_needed(host) {
+            return Ok(Some(self.reconnect_frame(host, &error)));
+        }
+        if let Some(frame) = self.retained_playback_frame() {
+            return Ok(Some(frame));
         }
         Ok(Some(views::apply_status_bar(
             RenderFrame::noop(),

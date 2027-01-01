@@ -2396,8 +2396,11 @@ fn album_drilldown_emits_push_final_frame_and_nav_popped_syncs_stack() {
         .expect("loading push notification");
     assert!(loading_push.toast.is_none());
 
-    let popped = harness.nav_popped("library", "album-album-1", VIEW_LIBRARY_SEARCH);
-    assert!(popped.is_none());
+    let popped = harness
+        .nav_popped("library", "album-album-1", VIEW_LIBRARY_SEARCH)
+        .expect("popped parent refresh");
+    assert_eq!(popped.nav, NavDirective::Retain);
+    assert_eq!(expect_list(&popped).id, VIEW_LIBRARY_SEARCH);
 
     let (plugin, result, _) = harness.finish();
     assert!(result.is_ok());
@@ -7135,14 +7138,15 @@ fn status_bar_seek_and_volume_controls_clamp_and_update_state() {
 
 #[test]
 fn status_bar_repeat_cycles_and_preserves_state_on_error() {
+    let live_playback = |repeat_state: &str| {
+        let mut playback = playback_with_context(true, "album", "spotify:album:album-1");
+        playback["repeat_state"] = json!(repeat_state);
+        playback
+    };
     let mut fake = FakeHost::default();
     fake.seed_connected();
     seed_context_cache(&mut fake, "spotify:album:album-1", "album", Vec::new(), 0);
-    fake.respond_json_path(
-        "GET",
-        "/v1/me/player",
-        playback_with_context(true, "album", "spotify:album:album-1"),
-    );
+    fake.respond_json_path("GET", "/v1/me/player", live_playback("off"));
     fake.respond_json_path(
         "GET",
         "/v1/me/player/recently-played?limit=10",
@@ -7178,6 +7182,9 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_playback("context"));
 
     let next = harness.action(
         "library",
@@ -7194,6 +7201,9 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_playback("track"));
 
     let next = harness.action(
         "library",
@@ -7210,6 +7220,9 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_playback("off"));
     assert_eq!(
         request_pairs(&harness.fake),
         vec![
@@ -7222,14 +7235,17 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
                 "GET".to_string(),
                 spotify_url("/v1/me/top/tracks?limit=10&time_range=medium_term")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             (
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/repeat?state=context")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             (
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/repeat?state=track")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             (
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/repeat?state=off")
@@ -7261,14 +7277,15 @@ fn status_bar_repeat_cycles_and_preserves_state_on_error() {
 
 #[test]
 fn status_bar_shuffle_toggles_and_preserves_state_on_error() {
+    let live_playback = |shuffle: bool| {
+        let mut playback = playback_with_context(true, "album", "spotify:album:album-1");
+        playback["shuffle_state"] = json!(shuffle);
+        playback
+    };
     let mut fake = FakeHost::default();
     fake.seed_connected();
     seed_context_cache(&mut fake, "spotify:album:album-1", "album", Vec::new(), 0);
-    fake.respond_json_path(
-        "GET",
-        "/v1/me/player",
-        playback_with_context(true, "album", "spotify:album:album-1"),
-    );
+    fake.respond_json_path("GET", "/v1/me/player", live_playback(false));
     fake.respond_json_path(
         "GET",
         "/v1/me/player/recently-played?limit=10",
@@ -7312,6 +7329,9 @@ fn status_bar_shuffle_toggles_and_preserves_state_on_error() {
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_playback(true));
 
     let disabled = harness.action(
         "library",
@@ -7331,6 +7351,9 @@ fn status_bar_shuffle_toggles_and_preserves_state_on_error() {
         }
         other => panic!("unexpected status bar: {other:?}"),
     }
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_playback(false));
     assert_eq!(
         request_pairs(&harness.fake),
         vec![
@@ -7343,10 +7366,12 @@ fn status_bar_shuffle_toggles_and_preserves_state_on_error() {
                 "GET".to_string(),
                 spotify_url("/v1/me/top/tracks?limit=10&time_range=medium_term")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             (
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/shuffle?state=true")
             ),
+            ("GET".to_string(), spotify_url("/v1/me/player")),
             (
                 "PUT".to_string(),
                 spotify_url("/v1/me/player/shuffle?state=false")
@@ -8329,6 +8354,92 @@ fn expired_pending_playback_restores_previous_state() {
 }
 
 #[test]
+fn reopened_library_home_refreshes_playing_track_and_playlist_context() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    let mut harness = initialized(fake);
+    let initial = harness.open("library", "", json!({}));
+    let initial_list = expect_list(&initial);
+    assert_eq!(
+        find_list_item(initial_list, "home-now-playing").title,
+        "Midnight City"
+    );
+
+    let mut new_playback = playback_value(true);
+    new_playback["progress_ms"] = json!(32_000);
+    new_playback["context"] = json!({
+        "type": "playlist",
+        "uri": "spotify:playlist:playlist-2"
+    });
+    new_playback["item"] = track_3();
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", new_playback);
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-2?fields=id,name,uri,images,owner(display_name)",
+        json!({
+            "id": "playlist-2",
+            "name": "Night Drive",
+            "uri": "spotify:playlist:playlist-2",
+            "images": []
+        }),
+    );
+
+    let reopened = harness.reopened("library", VIEW_LIBRARY_SEARCH).unwrap();
+    assert_eq!(reopened.nav, NavDirective::Retain);
+    let list = expect_list(&reopened);
+    let context = find_list_item(list, "home-now-playing-context");
+    assert_eq!(context.title, "Night Drive");
+    let now_playing = find_list_item(list, "home-now-playing");
+    assert_eq!(now_playing.title, "Instant Crush");
+    assert!(
+        now_playing
+            .subtitle
+            .as_deref()
+            .unwrap_or("")
+            .contains("Playing on Spotifast")
+    );
+    assert_eq!(list.sections[1].items[0].title, "Midnight City");
+    match reopened.status_bar.as_ref().expect("status bar") {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.title, "Instant Crush"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn reopened_now_playing_root_refreshes_track_detail() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    let mut harness = initialized(fake);
+    let initial = harness.open("now-playing", "", json!({}));
+    assert_eq!(expect_detail(&initial).title, "Midnight City");
+
+    let mut new_playback = playback_value(true);
+    new_playback["progress_ms"] = json!(12_000);
+    new_playback["item"] = track_3();
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", new_playback);
+
+    let reopened = harness.reopened("now-playing", VIEW_NOW_PLAYING).unwrap();
+    assert_eq!(reopened.nav, NavDirective::Retain);
+    assert_eq!(expect_detail(&reopened).title, "Instant Crush");
+    match reopened.status_bar.as_ref().expect("status bar") {
+        StatusBarUpdate::Set(bar) => assert_eq!(bar.title, "Instant Crush"),
+        other => panic!("unexpected status bar: {other:?}"),
+    }
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
 fn reopened_playlist_stays_when_same_context_or_idle_and_resets_when_hijacked() {
     let mut fake = FakeHost::default();
     fake.seed_connected();
@@ -8386,9 +8497,10 @@ fn reopened_playlist_stays_when_same_context_or_idle_and_resets_when_hijacked() 
         Some("playlist-playlist-a")
     );
 
-    // 1. Reopen while still playing Playlist B: stays on Playlist A (Noop + status bar).
+    // 1. Reopen while still playing Playlist B: stays on Playlist A and refreshes it in place.
     let stay = harness.reopened("library", "playlist-playlist-a").unwrap();
-    assert_eq!(stay.nav, NavDirective::Noop);
+    assert_eq!(stay.nav, NavDirective::Retain);
+    assert_eq!(expect_list(&stay).id, "playlist-playlist-a");
     assert!(matches!(stay.status_bar, Some(StatusBarUpdate::Set(_))));
 
     // 2. Reopen when player is 204 idle: treated as NOT hijacked, stays on Playlist A.
@@ -8396,7 +8508,8 @@ fn reopened_playlist_stays_when_same_context_or_idle_and_resets_when_hijacked() 
         .fake
         .respond_status_path("GET", "/v1/me/player", 204);
     let idle = harness.reopened("library", "playlist-playlist-a").unwrap();
-    assert_eq!(idle.nav, NavDirective::Noop);
+    assert_eq!(idle.nav, NavDirective::Retain);
+    assert_eq!(expect_list(&idle).id, "playlist-playlist-a");
     assert!(matches!(idle.status_bar, Some(StatusBarUpdate::Clear)));
 
     // 3. Reopen when playback was hijacked to Playlist C: resets to Home (Replace).
@@ -8436,6 +8549,691 @@ fn reopened_playlist_stays_when_same_context_or_idle_and_resets_when_hijacked() 
         }),
         Some(VIEW_LIBRARY_SEARCH)
     );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn reopened_and_elapsed_end_refresh_saved_albums_active_badge() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player",
+        playback_with_context(true, "album", "spotify:album:album-1"),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/albums?limit=50&offset=0",
+        json!({
+            "items": [{ "album": album_2() }, { "album": album_1() }],
+            "next": null,
+            "total": 2
+        }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let grid_frame = harness.search_changed("library", VIEW_LIBRARY_SEARCH, "", Some("albums"));
+    let grid = expect_grid(&grid_frame);
+    assert_eq!(grid.id, VIEW_LIBRARY_ALBUMS);
+    assert_eq!(grid.sections[0].items[0].title, "Hurry Up, We're Dreaming");
+    assert_eq!(grid.sections[0].items[1].title, "Random Access Memories");
+
+    let mut live_album_2 = playback_with_context(true, "album", "spotify:album:album-2");
+    live_album_2["item"] = track_3();
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_album_2);
+    let reopened = harness.reopened("library", VIEW_LIBRARY_ALBUMS).unwrap();
+    assert_eq!(reopened.nav, NavDirective::Retain);
+    let grid = expect_grid(&reopened);
+    assert_eq!(grid.id, VIEW_LIBRARY_ALBUMS);
+    assert_eq!(grid.sections[0].items[0].title, "Random Access Memories");
+    let badge = grid.sections[0].items[0]
+        .badge
+        .as_ref()
+        .expect("playing album badge");
+    assert_eq!(badge.text.as_deref(), Some("Playing"));
+
+    let mut live_album_1 = playback_with_context(true, "album", "spotify:album:album-1");
+    live_album_1["item"] = track_1();
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", live_album_1);
+    let refreshed = harness.action(
+        "library",
+        VIEW_LIBRARY_ALBUMS,
+        "album-grid-0",
+        "__status_bar_elapsed_end",
+        json!({}),
+    );
+    assert_eq!(refreshed.nav, NavDirective::Retain);
+    let grid = expect_grid(&refreshed);
+    assert_eq!(grid.sections[0].items[0].title, "Hurry Up, We're Dreaming");
+    let badge = grid.sections[0].items[0]
+        .badge
+        .as_ref()
+        .expect("playing album badge");
+    assert_eq!(badge.text.as_deref(), Some("Playing"));
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn reopened_pushed_album_refreshes_playing_track_row() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        "/v1/albums/album-1",
+        album_detail(album_1(), vec![track_1(), track_2()]),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let pushed = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "album-grid-0",
+        "open-album",
+        json!({
+            "id": "album-1",
+            "title": "Hurry Up, We're Dreaming",
+            "uri": "spotify:album:album-1",
+            "image_url": "https://i.scdn.co/image/album-1.jpg"
+        }),
+    );
+    assert_eq!(expect_list(&pushed).id, "album-album-1");
+
+    let mut live = playback_with_context(true, "album", "spotify:album:album-1");
+    live["item"] = track_2();
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    let reopened = harness.reopened("library", "album-album-1").unwrap();
+    assert_eq!(reopened.nav, NavDirective::Retain);
+    let list = expect_list(&reopened);
+    assert_eq!(list.id, "album-album-1");
+    assert!(!accessory_has_text(
+        &list.sections[0].items[0].accessories,
+        "Playing"
+    ));
+    assert!(accessory_has_text(
+        &list.sections[0].items[1].accessories,
+        "Playing"
+    ));
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn nav_popped_refreshes_parent_after_playback_changes_in_album_view() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.seed_home(false);
+    fake.respond_json_path(
+        "GET",
+        "/v1/albums/album-1",
+        album_detail(album_1(), vec![track_1(), track_2()]),
+    );
+    fake.respond_status_path("PUT", "/v1/me/player/play", 204);
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "album-grid-0",
+        "open-album",
+        json!({
+            "id": "album-1",
+            "title": "Hurry Up, We're Dreaming",
+            "uri": "spotify:album:album-1",
+            "image_url": "https://i.scdn.co/image/album-1.jpg"
+        }),
+    );
+    let mut live = playback_with_context(true, "album", "spotify:album:album-1");
+    live["item"] = track_2();
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    harness.action(
+        "library",
+        "album-album-1",
+        "album-album-1-track-1",
+        "play-track",
+        json!({
+            "id": "track-2",
+            "uri": "spotify:track:track-2",
+            "title": "Outro",
+            "context_uri": "spotify:album:album-1",
+            "position": 1
+        }),
+    );
+
+    let popped = harness
+        .nav_popped("library", "album-album-1", VIEW_LIBRARY_SEARCH)
+        .expect("popped parent refresh");
+    assert_eq!(popped.nav, NavDirective::Retain);
+    let list = expect_list(&popped);
+    assert_eq!(list.id, VIEW_LIBRARY_SEARCH);
+    assert_eq!(find_list_item(list, "home-now-playing").title, "Outro");
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Hurry Up, We're Dreaming"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+fn external_playlist_2_playback(progress_ms: u64) -> Value {
+    let mut live = playback_with_context(true, "playlist", "spotify:playlist:playlist-2");
+    live["progress_ms"] = json!(progress_ms);
+    live["item"] = track_3();
+    live
+}
+
+fn respond_playlist_2_metadata(fake: &mut FakeHost) {
+    fake.respond_json_path(
+        "GET",
+        "/v1/playlists/playlist-2?fields=id,name,uri,images,owner(display_name)",
+        json!({
+            "id": "playlist-2",
+            "name": "Night Drive",
+            "uri": "spotify:playlist:playlist-2",
+            "images": []
+        }),
+    );
+}
+
+#[test]
+fn status_bar_seek_adopts_external_playback_and_context() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", external_playlist_2_playback(1000));
+    respond_playlist_2_metadata(&mut harness.fake);
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/seek?position_ms=16000", 204);
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-seek-forward",
+        json!({}),
+    );
+    let list = expect_list(&frame);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Night Drive"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn status_bar_volume_adopts_external_playback_and_context() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", external_playlist_2_playback(1000));
+    respond_playlist_2_metadata(&mut harness.fake);
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/volume?volume_percent=75", 204);
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-vol-up",
+        json!({}),
+    );
+    let list = expect_list(&frame);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Night Drive"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn status_bar_pause_adopts_external_playback_and_context() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", external_playlist_2_playback(1000));
+    respond_playlist_2_metadata(&mut harness.fake);
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/pause", 204);
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-playback",
+        json!({}),
+    );
+    assert_eq!(frame.toast.as_ref().unwrap().title, "Paused");
+    let list = expect_list(&frame);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Night Drive"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn shuffle_and_repeat_follow_external_live_state() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let mut live = playback_value(true);
+    live["shuffle_state"] = json!(true);
+    live["repeat_state"] = json!("context");
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/shuffle?state=false", 204);
+    harness
+        .fake
+        .respond_status_path("PUT", "/v1/me/player/repeat?state=track", 204);
+
+    let shuffled = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-shuffle",
+        json!({}),
+    );
+    assert_eq!(
+        shuffled.toast.as_ref().unwrap().message.as_deref(),
+        Some("Off")
+    );
+    let repeated = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-cycle-repeat",
+        json!({}),
+    );
+    assert_eq!(repeated.toast.as_ref().unwrap().title, "Repeat One");
+    assert_eq!(
+        repeated.toast.as_ref().unwrap().message.as_deref(),
+        Some("Track")
+    );
+    let puts: Vec<String> = request_pairs(&harness.fake)
+        .into_iter()
+        .filter(|(method, _)| method == "PUT")
+        .map(|(_, url)| url)
+        .collect();
+    assert_eq!(
+        puts,
+        vec![
+            spotify_url("/v1/me/player/shuffle?state=false"),
+            spotify_url("/v1/me/player/repeat?state=track"),
+        ]
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn pushed_devices_reopen_and_elapsed_end_refresh_active_device() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![soloist_device(true), phone_device(false)]),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let devices = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "switch-device",
+        json!({}),
+    );
+    let list = expect_list(&devices);
+    assert_eq!(list.id, VIEW_DEVICES);
+    assert!(accessory_has_tag(
+        &list.sections[0].items[0].accessories,
+        "Active"
+    ));
+    assert!(!accessory_has_tag(
+        &list.sections[0].items[1].accessories,
+        "Active"
+    ));
+
+    let mut live = playback_value(true);
+    live["device"] = phone_device(true);
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![soloist_device(false), phone_device(true)]),
+    );
+    let reopened = harness.reopened("library", VIEW_DEVICES).unwrap();
+    assert_eq!(reopened.nav, NavDirective::Retain);
+    let list = expect_list(&reopened);
+    assert_eq!(list.id, VIEW_DEVICES);
+    assert!(!accessory_has_tag(
+        &list.sections[0].items[0].accessories,
+        "Active"
+    ));
+    assert!(accessory_has_tag(
+        &list.sections[0].items[1].accessories,
+        "Active"
+    ));
+
+    let mut live = playback_value(true);
+    live["device"] = soloist_device(true);
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    harness.fake.respond_json_path(
+        "GET",
+        "/v1/me/player/devices",
+        devices_body(vec![soloist_device(true), phone_device(false)]),
+    );
+    let refreshed = harness.action(
+        "library",
+        VIEW_DEVICES,
+        "device-0-soloist-id",
+        "__status_bar_elapsed_end",
+        json!({}),
+    );
+    assert_eq!(refreshed.nav, NavDirective::Retain);
+    let list = expect_list(&refreshed);
+    assert_eq!(list.id, VIEW_DEVICES);
+    assert!(accessory_has_tag(
+        &list.sections[0].items[0].accessories,
+        "Active"
+    ));
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn status_seek_error_after_external_change_refreshes_view() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", external_playlist_2_playback(1000));
+    respond_playlist_2_metadata(&mut harness.fake);
+    harness.fake.respond_error_path(
+        "PUT",
+        "/v1/me/player/seek?position_ms=16000",
+        500,
+        "UNKNOWN",
+        "Seek failed",
+    );
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-seek-forward",
+        json!({}),
+    );
+    assert_eq!(frame.toast.as_ref().unwrap().style, ToastStyle::Error);
+    assert_eq!(frame.nav, NavDirective::Retain);
+    let list = expect_list(&frame);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Night Drive"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn status_volume_unavailable_after_external_change_refreshes_view() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    let mut live = external_playlist_2_playback(1000);
+    live["device"]["volume_percent"] = Value::Null;
+    harness.fake.respond_json_path("GET", "/v1/me/player", live);
+    respond_playlist_2_metadata(&mut harness.fake);
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-vol-up",
+        json!({}),
+    );
+    assert_eq!(frame.toast.as_ref().unwrap().title, "Volume Unavailable");
+    assert_eq!(frame.nav, NavDirective::Retain);
+    let list = expect_list(&frame);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    assert_eq!(
+        find_list_item(list, "home-now-playing-context").title,
+        "Night Drive"
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn shuffle_unavailable_after_live_idle_refreshes_view() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    harness.open("library", "", json!({}));
+    harness
+        .fake
+        .respond_status_path("GET", "/v1/me/player", 204);
+
+    let frame = harness.action(
+        "library",
+        VIEW_LIBRARY_SEARCH,
+        "home-now-playing",
+        "status-toggle-shuffle",
+        json!({}),
+    );
+    assert_eq!(frame.toast.as_ref().unwrap().title, "Shuffle Unavailable");
+    assert_eq!(frame.nav, NavDirective::Retain);
+    assert!(matches!(frame.status_bar, Some(StatusBarUpdate::Clear)));
+    let list = expect_list(&frame);
+    assert!(
+        !list
+            .sections
+            .iter()
+            .flat_map(|section| section.items.iter())
+            .any(|item| item.id == "home-now-playing")
+    );
+
+    let (_, result, _) = harness.finish();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn warm_library_reopen_records_previous_track_when_live_playback_changed() {
+    let mut fake = FakeHost::default();
+    fake.seed_connected();
+    fake.respond_json_path("GET", "/v1/me/player", playback_value(true));
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/player/recently-played?limit=10",
+        json!({ "items": [{ "track": track_2() }] }),
+    );
+    fake.respond_json_path(
+        "GET",
+        "/v1/me/top/tracks?limit=10&time_range=medium_term",
+        json!({ "items": [] }),
+    );
+    let mut harness = initialized(fake);
+    let first = harness.open("library", "", json!({}));
+    let first_list = expect_list(&first);
+    let first_recent: Vec<&str> = first_list.sections[1]
+        .items
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(first_recent, vec!["Outro"]);
+
+    let mut new_playback = playback_value(true);
+    new_playback["progress_ms"] = json!(1000);
+    new_playback["item"] = track_3();
+    harness
+        .fake
+        .respond_json_path("GET", "/v1/me/player", new_playback);
+    let reopened = harness.open("library", "", json!({}));
+    let list = expect_list(&reopened);
+    assert_eq!(
+        find_list_item(list, "home-now-playing").title,
+        "Instant Crush"
+    );
+    let recent: Vec<&str> = list.sections[1]
+        .items
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(recent, vec!["Midnight City", "Outro"]);
 
     let (_, result, _) = harness.finish();
     assert!(result.is_ok());
